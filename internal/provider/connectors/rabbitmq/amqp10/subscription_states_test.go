@@ -43,23 +43,46 @@ func (c *subscriptionConsumerStub) Close(context.Context) error {
 }
 
 type subscriptionDeliveryStub struct {
-	message *amqp.Message
+	message                    *amqp.Message
+	accept                     func(context.Context) error
+	acceptedContext            context.Context
+	acceptCalls                int
+	unsupportedSettlementCalls int
 }
 
-func (d *subscriptionDeliveryStub) Message() *amqp.Message                   { return d.message }
-func (*subscriptionDeliveryStub) Accept(context.Context) error               { return nil }
-func (*subscriptionDeliveryStub) Discard(context.Context, *amqp.Error) error { return nil }
-func (*subscriptionDeliveryStub) DiscardWithAnnotations(context.Context, amqp.Annotations) error {
+func (d *subscriptionDeliveryStub) Message() *amqp.Message { return d.message }
+func (d *subscriptionDeliveryStub) Accept(ctx context.Context) error {
+	d.acceptCalls++
+	d.acceptedContext = ctx
+	if d.accept != nil {
+		return d.accept(ctx)
+	}
 	return nil
 }
-func (*subscriptionDeliveryStub) Requeue(context.Context) error { return nil }
-func (*subscriptionDeliveryStub) RequeueWithAnnotations(context.Context, amqp.Annotations) error {
+func (d *subscriptionDeliveryStub) Discard(context.Context, *amqp.Error) error {
+	d.unsupportedSettlementCalls++
 	return nil
 }
-func (*subscriptionDeliveryStub) RequeueWithAnnotationsAndDeliveryFailed(context.Context, amqp.Annotations, bool) error {
+func (d *subscriptionDeliveryStub) DiscardWithAnnotations(context.Context, amqp.Annotations) error {
+	d.unsupportedSettlementCalls++
 	return nil
 }
-func (*subscriptionDeliveryStub) DelayRetry(context.Context, time.Duration, bool) error { return nil }
+func (d *subscriptionDeliveryStub) Requeue(context.Context) error {
+	d.unsupportedSettlementCalls++
+	return nil
+}
+func (d *subscriptionDeliveryStub) RequeueWithAnnotations(context.Context, amqp.Annotations) error {
+	d.unsupportedSettlementCalls++
+	return nil
+}
+func (d *subscriptionDeliveryStub) RequeueWithAnnotationsAndDeliveryFailed(context.Context, amqp.Annotations, bool) error {
+	d.unsupportedSettlementCalls++
+	return nil
+}
+func (d *subscriptionDeliveryStub) DelayRetry(context.Context, time.Duration, bool) error {
+	d.unsupportedSettlementCalls++
+	return nil
+}
 
 type waitForConnectProviderStub struct {
 	provider.Provider
@@ -121,6 +144,66 @@ func Test_SubscriptionReleaseSessionIsIdempotent(t *testing.T) {
 	case <-consumer.closeCalled:
 	default:
 		t.Fatal("consumer was not closed")
+	}
+}
+
+func Test_SubscriptionOnDeliveryReleaseAcceptsTimedOutDelivery(t *testing.T) {
+	tests := []struct {
+		name       string
+		acceptErr  error
+		wantLogErr bool
+	}{
+		{name: "accepts successfully"},
+		{name: "reports accept failure", acceptErr: errors.New("timed-out accept failed"), wantLogErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			log, cleanupLogger := util.GetTestLoggerWithCleanup()
+			defer cleanupLogger()
+
+			ctx := context.Background()
+			consumer := &subscriptionConsumerStub{
+				closeCalled: make(chan struct{}),
+				receive: func(ctx context.Context) (ramqp10.IDeliveryContext, error) {
+					<-ctx.Done()
+					return nil, ctx.Err()
+				},
+			}
+			connection := &rabbitMQAMQP10ConnectionMock{}
+			var consumerOptions *ramqp10.ConsumerOptions
+			connection.On("NewConsumer", ctx, testBindingQueueName, mock.Anything).
+				Run(func(args mock.Arguments) {
+					var ok bool
+					consumerOptions, ok = args.Get(2).(*ramqp10.ConsumerOptions)
+					require.True(t, ok)
+				}).Return(consumer, nil).Once()
+			bd := &BrokerDetails{
+				ClientIdentifier: testSubscriptionClient,
+				Connection:       connection,
+				ActiveMessages:   util.NewConcurrentMap(),
+			}
+			subscription := &Subscription{ctx: ctx, source: newTestQueueSource(), bd: bd}
+
+			_, state, transitionErr := subscription.createConsumer(testBindingQueueName)
+
+			require.Nil(t, transitionErr)
+			assert.Equal(t, subscribeStateNone, state)
+			require.NotNil(t, consumerOptions)
+			require.NotNil(t, consumerOptions.OnDeliveryRelease)
+			releaseCtx := &subscriptionDeliveryStub{accept: func(context.Context) error { return tt.acceptErr }}
+
+			consumerOptions.OnDeliveryRelease(releaseCtx, releaseCtx.Message())
+
+			assert.Equal(t, 1, releaseCtx.acceptCalls)
+			assert.NotNil(t, releaseCtx.acceptedContext)
+			assert.Equal(t, 0, releaseCtx.unsupportedSettlementCalls)
+			assert.Equal(t, 0, bd.ActiveMessages.Length())
+			if tt.wantLogErr {
+				assert.Contains(t, string(log.GetOutput()), tt.acceptErr.Error())
+			}
+			connection.AssertExpectations(t)
+		})
 	}
 }
 

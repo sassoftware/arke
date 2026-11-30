@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	goamqp "github.com/Azure/go-amqp"
 	ramqp "github.com/rabbitmq/rabbitmq-amqp-go-client/pkg/rabbitmqamqp"
 	"github.com/sassoftware/arke/i18n"
 	"github.com/sassoftware/arke/internal/provider"
@@ -123,7 +124,11 @@ func (s *Subscription) createConsumer(queueName string) (rabbitMQAMQP10ConsumerS
 				logger.Debugf("SAC state changed for consumerID %s on queue %s: active=%v", consumer.Id(), queue, isActive)
 			}
 		},
-		OnDeliveryRelease: nil, // TODO: ack ticket
+		OnDeliveryRelease: func(deliveryCtx ramqp.IDeliveryContext, _ *goamqp.Message) {
+			if err := deliveryCtx.Accept(context.Background()); err != nil {
+				util.Logger.Warn(i18n.ClientAckError, err.Error(), s.bd.ClientIdentifier)
+			}
+		},
 	}
 	conn := s.bd.connection()
 	if conn == nil {
