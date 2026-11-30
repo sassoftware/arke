@@ -266,7 +266,27 @@ func (prov *rabbitMQAMQP10Provider) Subscribe(ctx context.Context, source *pb.So
 	return nil
 }
 
-func (prov *rabbitMQAMQP10Provider) Ack(context.Context, string) *pb.Error {
+func (prov *rabbitMQAMQP10Provider) Ack(ctx context.Context, msgid string) *pb.Error {
+	bd, err := prov.getBrokerDetails(ctx)
+	if err != nil {
+		return &pb.Error{Message: err.Error()}
+	}
+
+	value, ok := bd.ActiveMessages.Get(msgid)
+	if !ok {
+		return &pb.Error{Message: fmt.Sprintf("No message with uuid %s", msgid)}
+	}
+	delivery, ok := value.(*activeDelivery)
+	if !ok || delivery == nil || delivery.delivery == nil {
+		return &pb.Error{Message: fmt.Sprintf("No message with uuid %s", msgid)}
+	}
+
+	if err := delivery.delivery.Accept(ctx); err != nil {
+		util.Logger.Warn(i18n.ClientAckError, err.Error(), bd.ClientIdentifier)
+		return &pb.Error{Message: err.Error()}
+	}
+
+	bd.ActiveMessages.DeleteIfEqual(msgid, delivery)
 	return nil
 }
 
