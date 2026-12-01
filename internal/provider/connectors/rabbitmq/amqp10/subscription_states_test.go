@@ -147,64 +147,52 @@ func Test_SubscriptionReleaseSessionIsIdempotent(t *testing.T) {
 	}
 }
 
-func Test_SubscriptionOnDeliveryReleaseAcceptsTimedOutDelivery(t *testing.T) {
-	tests := []struct {
-		name       string
-		acceptErr  error
-		wantLogErr bool
-	}{
-		{name: "accepts successfully"},
-		{name: "reports accept failure", acceptErr: errors.New("timed-out accept failed"), wantLogErr: true},
+func Test_SubscriptionOnDeliveryReleaseSignalsRecovery(t *testing.T) {
+	ctx := context.Background()
+	consumer := &subscriptionConsumerStub{
+		closeCalled: make(chan struct{}),
+		receive: func(ctx context.Context) (ramqp10.IDeliveryContext, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
 	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			log, cleanupLogger := util.GetTestLoggerWithCleanup()
-			defer cleanupLogger()
-
-			ctx := context.Background()
-			consumer := &subscriptionConsumerStub{
-				closeCalled: make(chan struct{}),
-				receive: func(ctx context.Context) (ramqp10.IDeliveryContext, error) {
-					<-ctx.Done()
-					return nil, ctx.Err()
-				},
-			}
-			connection := &rabbitMQAMQP10ConnectionMock{}
-			var consumerOptions *ramqp10.ConsumerOptions
-			connection.On("NewConsumer", ctx, testBindingQueueName, mock.Anything).
-				Run(func(args mock.Arguments) {
-					var ok bool
-					consumerOptions, ok = args.Get(2).(*ramqp10.ConsumerOptions)
-					require.True(t, ok)
-				}).Return(consumer, nil).Once()
-			bd := &BrokerDetails{
-				ClientIdentifier: testSubscriptionClient,
-				Connection:       connection,
-				ActiveMessages:   util.NewConcurrentMap(),
-			}
-			subscription := &Subscription{ctx: ctx, source: newTestQueueSource(), bd: bd}
-
-			_, state, transitionErr := subscription.createConsumer(testBindingQueueName)
-
-			require.Nil(t, transitionErr)
-			assert.Equal(t, subscribeStateNone, state)
-			require.NotNil(t, consumerOptions)
-			require.NotNil(t, consumerOptions.OnDeliveryRelease)
-			releaseCtx := &subscriptionDeliveryStub{accept: func(context.Context) error { return tt.acceptErr }}
-
-			consumerOptions.OnDeliveryRelease(releaseCtx, releaseCtx.Message())
-
-			assert.Equal(t, 1, releaseCtx.acceptCalls)
-			assert.NotNil(t, releaseCtx.acceptedContext)
-			assert.Equal(t, 0, releaseCtx.unsupportedSettlementCalls)
-			assert.Equal(t, 0, bd.ActiveMessages.Length())
-			if tt.wantLogErr {
-				assert.Contains(t, string(log.GetOutput()), tt.acceptErr.Error())
-			}
-			connection.AssertExpectations(t)
-		})
+	connection := &rabbitMQAMQP10ConnectionMock{}
+	var consumerOptions *ramqp10.ConsumerOptions
+	connection.On("NewConsumer", ctx, testBindingQueueName, mock.Anything).
+		Run(func(args mock.Arguments) {
+			var ok bool
+			consumerOptions, ok = args.Get(2).(*ramqp10.ConsumerOptions)
+			require.True(t, ok)
+		}).Return(consumer, nil).Once()
+	bd := &BrokerDetails{
+		ClientIdentifier: testSubscriptionClient,
+		Connection:       connection,
+		ActiveMessages:   util.NewConcurrentMap(),
 	}
+	subscription := &Subscription{ctx: ctx, source: newTestQueueSource(), bd: bd}
+
+	_, deliveryTimeout, state, transitionErr := subscription.createConsumer(testBindingQueueName)
+
+	require.Nil(t, transitionErr)
+	assert.Equal(t, subscribeStateNone, state)
+	require.NotNil(t, consumerOptions)
+	require.NotNil(t, consumerOptions.OnDeliveryRelease)
+	subscription.session = subscription.startReceiving(consumer, testBindingQueueName, deliveryTimeout)
+	releaseCtx := &subscriptionDeliveryStub{}
+
+	consumerOptions.OnDeliveryRelease(releaseCtx, releaseCtx.Message())
+
+	assert.Zero(t, releaseCtx.acceptCalls)
+	state, transitionErr = subscription.running()
+	assert.Nil(t, transitionErr)
+	assert.Equal(t, subscribeStateRecovering, state)
+	subscription.releaseSession()
+	select {
+	case <-consumer.closeCalled:
+	default:
+		t.Fatal("timed-out consumer was not closed for recovery")
+	}
+	connection.AssertExpectations(t)
 }
 
 func Test_SubscriptionRecoveringAndStoppingReleaseSession(t *testing.T) {
