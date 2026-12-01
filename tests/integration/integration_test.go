@@ -12,6 +12,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -104,6 +105,17 @@ func GetEnvMap(t *testing.T, composeFile string) map[string]string {
 		envVars = GetEnvMapFromList(os.Environ())
 	}
 	return envVars
+}
+
+func GetDockerComposeFile() string {
+	// It _should_ be in the current directory, but should never be more than
+	// two levels up
+	for _, file := range []string{".", "../", "../../"} {
+		if _, err := os.Stat(filepath.Join(file, "docker-compose.yml")); err == nil {
+			return filepath.Join(file, "docker-compose.yml")
+		}
+	}
+	return ""
 }
 
 func GetRateLimitValues(t *testing.T, composeFile string) (*RateLimitSettings, error) {
@@ -2464,9 +2476,11 @@ func TestSubscribeAckInvalidIDNoConnect(t *testing.T) {
 }
 
 func TestRateLimits(t *testing.T) {
-	t.Skip("hate this test because it requires docker-compose-yaml to be in your directory")
 	// Collect rate limit values either from docker-compose or the env vars
-	composeFile := "docker-compose.yml"
+	composeFile := GetDockerComposeFile()
+	if composeFile == "" {
+		t.Skip("docker-compose.yml not found")
+	}
 	rlSettings, err := GetRateLimitValues(t, composeFile)
 	if err != nil {
 		t.Skipf("rate values not available: %v", err)
