@@ -280,6 +280,7 @@ func (prov *rabbitMQAMQP10Provider) Ack(ctx context.Context, msgid string) *pb.E
 
 	if err := delivery.delivery.Accept(ctx); err != nil {
 		util.Logger.Warn(i18n.ClientAckError, err.Error(), bd.ClientIdentifier)
+		bd.ActiveMessages.DeleteIfEqual(msgid, delivery)
 		return &pb.Error{Message: err.Error()}
 	}
 
