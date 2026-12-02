@@ -130,6 +130,11 @@ func (s *Subscription) createConsumer(queueName string) (rabbitMQAMQP10ConsumerS
 			// AMQP 0.9.1 closes the channel on acknowledgement timeout, leaving
 			// the unacknowledged message available for redelivery. Tear down this
 			// consumer instead of accepting the timeout release and losing it.
+			util.Logger.Warn(
+				i18n.ClientAckError,
+				fmt.Sprintf("acknowledgement timed out for queue %s", queueName),
+				s.bd.ClientIdentifier,
+			)
 			select {
 			case deliveryTimeout <- struct{}{}:
 			default:

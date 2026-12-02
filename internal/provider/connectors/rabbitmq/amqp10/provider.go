@@ -278,7 +278,7 @@ func (prov *rabbitMQAMQP10Provider) Ack(ctx context.Context, msgid string) *pb.E
 	}
 	delivery, ok := value.(*activeDelivery)
 	if !ok || delivery == nil || delivery.delivery == nil {
-		return &pb.Error{Message: fmt.Sprintf("No message with uuid %s", msgid)}
+		return &pb.Error{Message: fmt.Sprintf("Invalid active delivery for message uuid %s", msgid)}
 	}
 
 	if err := delivery.delivery.Accept(ctx); err != nil {
