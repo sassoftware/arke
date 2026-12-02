@@ -187,5 +187,8 @@ failover_test: ## Runs connection-resilience and failover integration tests (req
 	export ARKE_BROKER_PASSWORD=admin ; \
 	cd tests/integration ; go test -count=1 -v -timeout 3m -tags=failover ./
 
+i18n-work:
+	grep -n --exclude-dir=.git -R 'util.Logger\.\(Info\|Warn\)' . | grep -v 'i18n.'
+
 help: ## Lists the makefile's targets
 	@grep -E '^[a-z.A-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-30s\033[0m %s\n", $$1, $$2}'
