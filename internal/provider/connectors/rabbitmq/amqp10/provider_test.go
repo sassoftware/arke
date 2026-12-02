@@ -673,7 +673,7 @@ func Test_amqp10provider_Nack(t *testing.T) {
 		assert.Equal(t, "No message with uuid missing-id", err.GetMessage())
 	})
 
-	t.Run("propagates settlement error", func(t *testing.T) {
+	t.Run("propagates settlement error and removes active delivery", func(t *testing.T) {
 		ctx, clientIdentifier := newTestProviderContext(t, "nack-error")
 		prov := newTestRabbitMQAMQP10Provider()
 		bd := &BrokerDetails{ClientIdentifier: clientIdentifier, ActiveMessages: util.NewConcurrentMap()}
@@ -686,7 +686,7 @@ func Test_amqp10provider_Nack(t *testing.T) {
 		assert.Equal(t, "settlement failed", err.GetMessage())
 		assert.Equal(t, 1, delivery.discardCalls)
 		_, ok := bd.ActiveMessages.Get("message-id")
-		assert.True(t, ok)
+		assert.False(t, ok)
 	})
 }
 

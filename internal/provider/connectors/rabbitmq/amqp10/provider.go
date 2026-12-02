@@ -291,11 +291,11 @@ func (prov *rabbitMQAMQP10Provider) Nack(ctx context.Context, msgid string) *pb.
 	// Nack permanently rejects the delivery; this API has no requeue or
 	// disposition modifiers.
 	err = delivery.delivery.Discard(ctx, nil)
+	bd.ActiveMessages.DeleteIfEqual(msgid, delivery)
 	if err != nil {
 		util.Logger.Warn(i18n.ClientNackError, err.Error(), bd.ClientIdentifier)
 		return &pb.Error{Message: err.Error()}
 	}
-	bd.ActiveMessages.DeleteIfEqual(msgid, delivery)
 	util.Logger.Debug(i18n.NackMessage, bd.ClientIdentifier, msgid)
 	return nil
 }
