@@ -655,9 +655,8 @@ func Test_amqp10provider_AckSettlementError(t *testing.T) {
 	assert.Equal(t, wantErr.Error(), err.GetMessage())
 	assert.Same(t, ctx, deliveryCtx.acceptedContext)
 	assert.Equal(t, 1, deliveryCtx.acceptCalls)
-	got, exists := bd.ActiveMessages.Get("message-id")
-	assert.True(t, exists)
-	assert.Same(t, active, got)
+	_, exists := bd.ActiveMessages.Get("message-id")
+	assert.False(t, exists)
 }
 
 func Test_amqp10provider_Stats(t *testing.T) {
