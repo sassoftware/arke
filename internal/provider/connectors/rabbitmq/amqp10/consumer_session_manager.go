@@ -255,7 +255,7 @@ func (s *ConsumerSessionManager) deliver(session *consumerSession, delCtx ramqp.
 				return next, true
 			}
 		case <-s.ctx.Done():
-			util.Logger.Info(i18n.ConsumerSessionManagerCtxCanceledStopping, s.bd.ClientIdentifier)
+			util.Logger.Info(i18n.ConsumerSessionManagerCtxCanceledWhileFwd, s.bd.ClientIdentifier)
 			s.bd.ActiveMessages.Delete(m.Uuid)
 			return sessionStateStopping, true
 		}
