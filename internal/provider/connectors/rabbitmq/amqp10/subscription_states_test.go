@@ -43,23 +43,46 @@ func (c *subscriptionConsumerStub) Close(context.Context) error {
 }
 
 type subscriptionDeliveryStub struct {
-	message *amqp.Message
+	message                    *amqp.Message
+	accept                     func(context.Context) error
+	acceptedContext            context.Context
+	acceptCalls                int
+	unsupportedSettlementCalls int
 }
 
-func (d *subscriptionDeliveryStub) Message() *amqp.Message                   { return d.message }
-func (*subscriptionDeliveryStub) Accept(context.Context) error               { return nil }
-func (*subscriptionDeliveryStub) Discard(context.Context, *amqp.Error) error { return nil }
-func (*subscriptionDeliveryStub) DiscardWithAnnotations(context.Context, amqp.Annotations) error {
+func (d *subscriptionDeliveryStub) Message() *amqp.Message { return d.message }
+func (d *subscriptionDeliveryStub) Accept(ctx context.Context) error {
+	d.acceptCalls++
+	d.acceptedContext = ctx
+	if d.accept != nil {
+		return d.accept(ctx)
+	}
 	return nil
 }
-func (*subscriptionDeliveryStub) Requeue(context.Context) error { return nil }
-func (*subscriptionDeliveryStub) RequeueWithAnnotations(context.Context, amqp.Annotations) error {
+func (d *subscriptionDeliveryStub) Discard(context.Context, *amqp.Error) error {
+	d.unsupportedSettlementCalls++
 	return nil
 }
-func (*subscriptionDeliveryStub) RequeueWithAnnotationsAndDeliveryFailed(context.Context, amqp.Annotations, bool) error {
+func (d *subscriptionDeliveryStub) DiscardWithAnnotations(context.Context, amqp.Annotations) error {
+	d.unsupportedSettlementCalls++
 	return nil
 }
-func (*subscriptionDeliveryStub) DelayRetry(context.Context, time.Duration, bool) error { return nil }
+func (d *subscriptionDeliveryStub) Requeue(context.Context) error {
+	d.unsupportedSettlementCalls++
+	return nil
+}
+func (d *subscriptionDeliveryStub) RequeueWithAnnotations(context.Context, amqp.Annotations) error {
+	d.unsupportedSettlementCalls++
+	return nil
+}
+func (d *subscriptionDeliveryStub) RequeueWithAnnotationsAndDeliveryFailed(context.Context, amqp.Annotations, bool) error {
+	d.unsupportedSettlementCalls++
+	return nil
+}
+func (d *subscriptionDeliveryStub) DelayRetry(context.Context, time.Duration, bool) error {
+	d.unsupportedSettlementCalls++
+	return nil
+}
 
 type waitForConnectProviderStub struct {
 	provider.Provider
@@ -122,6 +145,70 @@ func Test_SubscriptionReleaseSessionIsIdempotent(t *testing.T) {
 	default:
 		t.Fatal("consumer was not closed")
 	}
+}
+
+func Test_SubscriptionOnDeliveryReleaseAcceptsAndSignalsTimeout(t *testing.T) {
+	log, cleanupLogger := util.GetTestLoggerWithCleanup()
+	defer cleanupLogger()
+
+	ctx := context.Background()
+	consumer := &subscriptionConsumerStub{
+		closeCalled: make(chan struct{}),
+		receive: func(ctx context.Context) (ramqp10.IDeliveryContext, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	}
+	connection := &rabbitMQAMQP10ConnectionMock{}
+	var consumerOptions *ramqp10.ConsumerOptions
+	connection.On("NewConsumer", ctx, testBindingQueueName, mock.Anything).
+		Run(func(args mock.Arguments) {
+			var ok bool
+			consumerOptions, ok = args.Get(2).(*ramqp10.ConsumerOptions)
+			require.True(t, ok)
+		}).Return(consumer, nil).Once()
+	bd := &BrokerDetails{
+		ClientIdentifier: testSubscriptionClient,
+		Connection:       connection,
+		ActiveMessages:   util.NewConcurrentMap(),
+	}
+	subscription := &Subscription{ctx: ctx, source: newTestQueueSource(), bd: bd}
+
+	_, deliveryTimeout, state, transitionErr := subscription.createConsumer(testBindingQueueName)
+
+	require.Nil(t, transitionErr)
+	assert.Equal(t, subscribeStateNone, state)
+	require.NotNil(t, consumerOptions)
+	require.NotNil(t, consumerOptions.OnDeliveryRelease)
+	subscription.session = subscription.startReceiving(consumer, testBindingQueueName, deliveryTimeout)
+	releaseCtx := &subscriptionDeliveryStub{message: &amqp.Message{}}
+
+	consumerOptions.OnDeliveryRelease(releaseCtx, releaseCtx.Message())
+
+	assert.Equal(t, 1, releaseCtx.acceptCalls)
+	assert.NotNil(t, releaseCtx.acceptedContext)
+	output := string(log.GetOutput())
+	assert.Contains(t, output, "acknowledgement timed out")
+	assert.Contains(t, output, testBindingQueueName)
+	select {
+	case release := <-deliveryTimeout:
+		assert.Same(t, releaseCtx.Message(), release.message)
+		assert.NoError(t, release.err)
+	default:
+		t.Fatal("delivery release event was not queued")
+	}
+	select {
+	case <-consumer.closeCalled:
+		t.Fatal("consumer was closed after accepting the release")
+	default:
+	}
+	subscription.releaseSession()
+	select {
+	case <-consumer.closeCalled:
+	default:
+		t.Fatal("consumer was not closed when releasing the session")
+	}
+	connection.AssertExpectations(t)
 }
 
 func Test_SubscriptionRecoveringAndStoppingReleaseSession(t *testing.T) {
