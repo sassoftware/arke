@@ -147,7 +147,7 @@ func Test_SubscriptionReleaseSessionIsIdempotent(t *testing.T) {
 	}
 }
 
-func Test_SubscriptionOnDeliveryReleaseSignalsRecovery(t *testing.T) {
+func Test_SubscriptionOnDeliveryReleaseAcceptsAndSignalsTimeout(t *testing.T) {
 	log, cleanupLogger := util.GetTestLoggerWithCleanup()
 	defer cleanupLogger()
 
@@ -181,22 +181,32 @@ func Test_SubscriptionOnDeliveryReleaseSignalsRecovery(t *testing.T) {
 	require.NotNil(t, consumerOptions)
 	require.NotNil(t, consumerOptions.OnDeliveryRelease)
 	subscription.session = subscription.startReceiving(consumer, testBindingQueueName, deliveryTimeout)
-	releaseCtx := &subscriptionDeliveryStub{}
+	releaseCtx := &subscriptionDeliveryStub{message: &amqp.Message{}}
 
 	consumerOptions.OnDeliveryRelease(releaseCtx, releaseCtx.Message())
 
-	assert.Zero(t, releaseCtx.acceptCalls)
+	assert.Equal(t, 1, releaseCtx.acceptCalls)
+	assert.NotNil(t, releaseCtx.acceptedContext)
 	output := string(log.GetOutput())
 	assert.Contains(t, output, "acknowledgement timed out")
 	assert.Contains(t, output, testBindingQueueName)
-	state, transitionErr = subscription.running()
-	assert.Nil(t, transitionErr)
-	assert.Equal(t, subscribeStateRecovering, state)
+	select {
+	case release := <-deliveryTimeout:
+		assert.Same(t, releaseCtx.Message(), release.message)
+		assert.NoError(t, release.err)
+	default:
+		t.Fatal("delivery release event was not queued")
+	}
+	select {
+	case <-consumer.closeCalled:
+		t.Fatal("consumer was closed after accepting the release")
+	default:
+	}
 	subscription.releaseSession()
 	select {
 	case <-consumer.closeCalled:
 	default:
-		t.Fatal("timed-out consumer was not closed for recovery")
+		t.Fatal("consumer was not closed when releasing the session")
 	}
 	connection.AssertExpectations(t)
 }
