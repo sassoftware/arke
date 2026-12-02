@@ -280,8 +280,12 @@ func (prov *rabbitMQAMQP10Provider) Nack(ctx context.Context, msgid string) *pb.
 	}
 
 	delivery, ok := value.(*activeDelivery)
-	if !ok || delivery == nil || delivery.delivery == nil {
-		return &pb.Error{Message: fmt.Sprintf("No active delivery with uuid %s", msgid)}
+	if !ok || delivery == nil {
+		return &pb.Error{Message: fmt.Sprintf("Invalid active delivery entry for message uuid %s", msgid)}
+	}
+	if delivery.delivery == nil {
+		bd.ActiveMessages.DeleteIfEqual(msgid, delivery)
+		return &pb.Error{Message: fmt.Sprintf("Active delivery for message uuid %s has no delivery context", msgid)}
 	}
 
 	// Nack permanently rejects the delivery; this API has no requeue or
@@ -291,7 +295,7 @@ func (prov *rabbitMQAMQP10Provider) Nack(ctx context.Context, msgid string) *pb.
 		util.Logger.Warn(i18n.ClientNackError, err.Error(), bd.ClientIdentifier)
 		return &pb.Error{Message: err.Error()}
 	}
-	bd.ActiveMessages.Delete(msgid)
+	bd.ActiveMessages.DeleteIfEqual(msgid, delivery)
 	util.Logger.Debug(i18n.NackMessage, bd.ClientIdentifier, msgid)
 	return nil
 }

@@ -605,10 +605,14 @@ type nackDeliveryContextStub struct {
 	rabbitmqamqp.IDeliveryContext
 	discardErr   error
 	discardCalls int
+	onDiscard    func()
 }
 
 func (stub *nackDeliveryContextStub) Discard(context.Context, *amqpgo.Error) error {
 	stub.discardCalls++
+	if stub.onDiscard != nil {
+		stub.onDiscard()
+	}
 	return stub.discardErr
 }
 
@@ -623,6 +627,38 @@ func Test_amqp10provider_Nack(t *testing.T) {
 
 		require.Nil(t, prov.Nack(ctx, "message-id"))
 		assert.Equal(t, 1, delivery.discardCalls)
+		_, ok := bd.ActiveMessages.Get("message-id")
+		assert.False(t, ok)
+	})
+
+	t.Run("preserves replacement active delivery", func(t *testing.T) {
+		ctx, clientIdentifier := newTestProviderContext(t, "nack-replaced")
+		prov := newTestRabbitMQAMQP10Provider()
+		bd := &BrokerDetails{ClientIdentifier: clientIdentifier, ActiveMessages: util.NewConcurrentMap()}
+		replacement := &activeDelivery{delivery: &nackDeliveryContextStub{}}
+		delivery := &nackDeliveryContextStub{onDiscard: func() {
+			bd.ActiveMessages.Add("message-id", replacement)
+		}}
+		bd.ActiveMessages.Add("message-id", &activeDelivery{delivery: delivery})
+		prov.connections.Add(clientIdentifier, bd)
+
+		require.Nil(t, prov.Nack(ctx, "message-id"))
+		assert.Equal(t, 1, delivery.discardCalls)
+		got, ok := bd.ActiveMessages.Get("message-id")
+		require.True(t, ok)
+		assert.Same(t, replacement, got)
+	})
+
+	t.Run("removes active delivery without context", func(t *testing.T) {
+		ctx, clientIdentifier := newTestProviderContext(t, "nack-no-context")
+		prov := newTestRabbitMQAMQP10Provider()
+		bd := &BrokerDetails{ClientIdentifier: clientIdentifier, ActiveMessages: util.NewConcurrentMap()}
+		bd.ActiveMessages.Add("message-id", &activeDelivery{})
+		prov.connections.Add(clientIdentifier, bd)
+
+		err := prov.Nack(ctx, "message-id")
+		require.NotNil(t, err)
+		assert.Equal(t, "Active delivery for message uuid message-id has no delivery context", err.GetMessage())
 		_, ok := bd.ActiveMessages.Get("message-id")
 		assert.False(t, ok)
 	})
