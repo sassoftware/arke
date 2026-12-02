@@ -38,9 +38,14 @@ type consumerSession struct {
 	startedAt       time.Time
 	incoming        chan ramqp.IDeliveryContext
 	receiveErrors   chan error
-	deliveryTimeout <-chan struct{}
+	deliveryTimeout <-chan deliveryReleaseEvent
 	cancel          context.CancelFunc
 	receiveWG       sync.WaitGroup
+}
+
+type deliveryReleaseEvent struct {
+	message *goamqp.Message
+	err     error
 }
 
 func consumerRecoveryBackoff(attempt int) time.Duration {
@@ -108,11 +113,16 @@ func (s *Subscription) releaseSession() {
 	s.closeConsumer(session)
 }
 
-// createConsumer returns a nil consumer together with the next state when one
-// cannot be created.
-func (s *Subscription) createConsumer(queueName string) (rabbitMQAMQP10ConsumerShim, <-chan struct{}, subscribeState, *subscribeStateTransitionError) {
+// createConsumer returns the consumer, a channel for broker-released timed-out
+// deliveries, the next state, and any transition error. The consumer is nil
+// when it cannot be created.
+func (s *Subscription) createConsumer(queueName string) (rabbitMQAMQP10ConsumerShim, <-chan deliveryReleaseEvent, subscribeState, *subscribeStateTransitionError) {
 	linkName := fmt.Sprintf("%s-consumer-%s", s.bd.ClientIdentifier, queueName)
-	deliveryTimeout := make(chan struct{}, 1)
+	deliveryTimeoutBuffer := int(s.source.GetPrefetchCount())
+	if deliveryTimeoutBuffer <= 0 {
+		deliveryTimeoutBuffer = 256
+	}
+	deliveryTimeout := make(chan deliveryReleaseEvent, deliveryTimeoutBuffer)
 	opts := &ramqp.ConsumerOptions{
 		ReceiverLinkName: linkName,
 		Id:               linkName,
@@ -126,18 +136,18 @@ func (s *Subscription) createConsumer(queueName string) (rabbitMQAMQP10ConsumerS
 				logger.Debugf("SAC state changed for consumerID %s on queue %s: active=%v", consumer.Id(), queue, isActive)
 			}
 		},
-		OnDeliveryRelease: func(_ ramqp.IDeliveryContext, _ *goamqp.Message) {
-			// AMQP 0.9.1 closes the channel on acknowledgement timeout, leaving
-			// the unacknowledged message available for redelivery. Tear down this
-			// consumer instead of accepting the timeout release and losing it.
-			util.Logger.Warn(
-				i18n.ClientAckError,
-				fmt.Sprintf("acknowledgement timed out for queue %s", queueName),
-				s.bd.ClientIdentifier,
-			)
+		OnDeliveryRelease: func(deliveryCtx ramqp.IDeliveryContext, message *goamqp.Message) {
+			// RabbitMQ has already released this delivery. Accepting the release
+			// unlocks the AMQP 1.0 consumer, allowing RabbitMQ to redeliver it.
+			err := deliveryCtx.Accept(context.Background())
+			timeoutMessage := fmt.Sprintf("acknowledgement timed out for queue %s", queueName)
+			if err != nil {
+				timeoutMessage += fmt.Sprintf("; failed to acknowledge released delivery: %v", err)
+			}
+			util.Logger.Warn(i18n.ClientAckError, timeoutMessage, s.bd.ClientIdentifier)
 			select {
-			case deliveryTimeout <- struct{}{}:
-			default:
+			case deliveryTimeout <- deliveryReleaseEvent{message: message, err: err}:
+			case <-s.ctx.Done():
 			}
 		},
 	}
@@ -170,7 +180,7 @@ func (s *Subscription) createConsumer(queueName string) (rabbitMQAMQP10ConsumerS
 	return consumer, deliveryTimeout, subscribeStateNone, nil
 }
 
-func (s *Subscription) startReceiving(consumer rabbitMQAMQP10ConsumerShim, queueName string, deliveryTimeout <-chan struct{}) *consumerSession {
+func (s *Subscription) startReceiving(consumer rabbitMQAMQP10ConsumerShim, queueName string, deliveryTimeout <-chan deliveryReleaseEvent) *consumerSession {
 	ctx, cancel := context.WithCancel(s.ctx)
 	session := &consumerSession{
 		consumer:        consumer,
@@ -236,8 +246,8 @@ func (s *Subscription) recoverFromReceiveError(session *consumerSession, err err
 	return subscribeStateRecovering
 }
 
-// consume runs until a connection event, receive failure, delivery timeout, or
-// cancellation ends the consumer, and returns the state to enter next.
+// consume runs until a connection event, receive failure, delivery-release
+// error, or cancellation ends the consumer, and returns the state to enter next.
 func (s *Subscription) consume(session *consumerSession) (subscribeState, *subscribeStateTransitionError) {
 	events := s.events()
 	for {
@@ -252,8 +262,11 @@ func (s *Subscription) consume(session *consumerSession) (subscribeState, *subsc
 			}
 		case err := <-session.receiveErrors:
 			return s.recoverFromReceiveError(session, err), nil
-		case <-session.deliveryTimeout:
-			return subscribeStateRecovering, nil
+		case release := <-session.deliveryTimeout:
+			s.removeActiveDelivery(release.message)
+			if release.err != nil {
+				return s.recoverFromDeliveryReleaseError(session, release.err), nil
+			}
 		case delCtx := <-session.incoming:
 			if next, leave := s.deliver(session, delCtx, events); leave {
 				return next, nil
@@ -280,9 +293,14 @@ func (s *Subscription) deliver(session *consumerSession, delCtx ramqp.IDeliveryC
 			return subscribeStateNone, false
 		case err := <-session.receiveErrors:
 			return s.recoverFromReceiveError(session, err), true
-		case <-session.deliveryTimeout:
-			s.bd.ActiveMessages.Delete(m.Uuid)
-			return subscribeStateRecovering, true
+		case release := <-session.deliveryTimeout:
+			s.removeActiveDelivery(release.message)
+			if release.err != nil {
+				return s.recoverFromDeliveryReleaseError(session, release.err), true
+			}
+			if delCtx.Message() == release.message {
+				return subscribeStateNone, false
+			}
 		case <-events:
 			// A wake-up can outlive its event, so keep forwarding when none is pending.
 			if next := s.takeEventAfter(s.consumerGeneration); next != subscribeStateNone {
@@ -296,6 +314,19 @@ func (s *Subscription) deliver(session *consumerSession, delCtx ramqp.IDeliveryC
 			return subscribeStateStopping, true
 		}
 	}
+}
+
+func (s *Subscription) recoverFromDeliveryReleaseError(session *consumerSession, err error) subscribeState {
+	if time.Since(session.startedAt) >= consumerStableDuration {
+		s.resetRecovery()
+	}
+	s.lastRecoveryError = &subscribeStateTransitionError{
+		err:              err,
+		msg:              "failed to acknowledge timed-out delivery release",
+		queue:            session.queueName,
+		clientIdentifier: s.bd.ClientIdentifier,
+	}
+	return subscribeStateRecovering
 }
 
 func (s *Subscription) resetRecovery() {
@@ -319,6 +350,22 @@ func (s *Subscription) cleanupActiveDeliveries() {
 		}
 		delivery, ok := value.(*activeDelivery)
 		if ok && delivery.subscription == s {
+			s.bd.ActiveMessages.DeleteIfEqual(uuid, delivery)
+		}
+	}
+}
+
+func (s *Subscription) removeActiveDelivery(message *goamqp.Message) {
+	if message == nil {
+		return
+	}
+	for _, uuid := range s.bd.ActiveMessages.GetList() {
+		value, ok := s.bd.ActiveMessages.Get(uuid)
+		if !ok {
+			continue
+		}
+		delivery, ok := value.(*activeDelivery)
+		if ok && delivery.subscription == s && delivery.delivery != nil && delivery.delivery.Message() == message {
 			s.bd.ActiveMessages.DeleteIfEqual(uuid, delivery)
 		}
 	}
