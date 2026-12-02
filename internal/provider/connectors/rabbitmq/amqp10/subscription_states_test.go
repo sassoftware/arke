@@ -148,6 +148,9 @@ func Test_SubscriptionReleaseSessionIsIdempotent(t *testing.T) {
 }
 
 func Test_SubscriptionOnDeliveryReleaseSignalsRecovery(t *testing.T) {
+	log, cleanupLogger := util.GetTestLoggerWithCleanup()
+	defer cleanupLogger()
+
 	ctx := context.Background()
 	consumer := &subscriptionConsumerStub{
 		closeCalled: make(chan struct{}),
@@ -183,6 +186,9 @@ func Test_SubscriptionOnDeliveryReleaseSignalsRecovery(t *testing.T) {
 	consumerOptions.OnDeliveryRelease(releaseCtx, releaseCtx.Message())
 
 	assert.Zero(t, releaseCtx.acceptCalls)
+	output := string(log.GetOutput())
+	assert.Contains(t, output, "acknowledgement timed out")
+	assert.Contains(t, output, testBindingQueueName)
 	state, transitionErr = subscription.running()
 	assert.Nil(t, transitionErr)
 	assert.Equal(t, subscribeStateRecovering, state)

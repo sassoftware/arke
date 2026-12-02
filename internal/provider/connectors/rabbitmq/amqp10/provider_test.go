@@ -642,6 +642,17 @@ func Test_amqp10provider_AckUnknownUUID(t *testing.T) {
 	assert.Equal(t, 1, bd.ActiveMessages.Length())
 }
 
+func Test_amqp10provider_AckInvalidActiveDelivery(t *testing.T) {
+	prov, ctx, bd := newAckTestProvider(t)
+	bd.ActiveMessages.Add("message-id", struct{}{})
+
+	err := prov.Ack(ctx, "message-id")
+
+	require.NotNil(t, err)
+	assert.Equal(t, "Invalid active delivery for message uuid message-id", err.GetMessage())
+	assert.Equal(t, 1, bd.ActiveMessages.Length())
+}
+
 func Test_amqp10provider_AckSettlementError(t *testing.T) {
 	prov, ctx, bd := newAckTestProvider(t)
 	wantErr := errors.New("accept failed")
