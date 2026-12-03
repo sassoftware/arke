@@ -243,6 +243,9 @@ func (prov *rabbitMQAMQP10Provider) Subscribe(ctx context.Context, source *pb.So
 	if err != nil {
 		return &pb.Error{Message: err.Error()}
 	}
+	if source.GetType() == pb.Source_STREAM {
+		return prov.streamSubscribe(ctx, bd, source, mc)
+	}
 	if err := prov.declareExchange(source.GetAddress(), bd); err != nil {
 		return &pb.Error{Message: err.Error()}
 	}

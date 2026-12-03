@@ -14,6 +14,7 @@ import (
 	pb "github.com/sassoftware/arke/api"
 	"github.com/sassoftware/arke/i18n"
 	"github.com/sassoftware/arke/internal/provider"
+	rabbitstream "github.com/sassoftware/arke/internal/provider/connectors/rabbitmq/stream"
 	"github.com/sassoftware/arke/internal/util"
 
 	"github.com/sassoftware/arke/internal/provider/connectors/amqp"
@@ -22,11 +23,12 @@ import (
 // BrokerDetails struct houses connection specific information for the broker
 type BrokerDetails struct {
 	amqp.CommonBrokerDetails
-	ctx        context.Context
-	cancel     context.CancelFunc
-	provider   provider.Provider
-	mgmtClient amqp.ManagementClientShim
-	Env        rabbitMQAMQP10EnvironmentShim
+	ctx              context.Context
+	cancel           context.CancelFunc
+	provider         provider.Provider
+	mgmtClient       amqp.ManagementClientShim
+	Env              rabbitMQAMQP10EnvironmentShim
+	StreamConnection rabbitstream.Connection
 
 	Connection rabbitMQAMQP10ConnectionShim
 
@@ -218,6 +220,12 @@ func (bd *BrokerDetails) disconnect() {
 			util.Logger.Warn(i18n.ErrorClosingConnection, bd.ClientIdentifier, err.Error())
 		}
 		bd.Connection = nil
+	}
+	if bd.StreamConnection != nil {
+		if err := bd.StreamConnection.Close(); err != nil {
+			util.Logger.Debugf("failed to close stream connection for client %s: %v", bd.ClientIdentifier, err)
+		}
+		bd.StreamConnection = nil
 	}
 
 	bd.setConnectionState(provider.DISCONNECTED)
