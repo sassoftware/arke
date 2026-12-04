@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	amqpgo "github.com/Azure/go-amqp"
 	rabbitmqamqp "github.com/rabbitmq/rabbitmq-amqp-go-client/pkg/rabbitmqamqp"
 	pb "github.com/sassoftware/arke/api"
 	"github.com/sassoftware/arke/internal/provider"
@@ -590,9 +591,6 @@ func Test_amqp10provider_StubbedMethods(t *testing.T) {
 	// TODO: Issue ... - delete
 	assert.Nil(t, prov.Ack(context.Background(), ""))
 
-	// TODO: Issue ... - delete
-	assert.Nil(t, prov.Nack(context.Background(), ""))
-
 	// TODO: Issue 195 - delete
 	assert.Nil(t, prov.Retry(context.Background(), nil, "", 0))
 
@@ -601,6 +599,95 @@ func Test_amqp10provider_StubbedMethods(t *testing.T) {
 
 	// TODO: Issue 193 - delete
 	assert.NotNil(t, prov.SourceStats(context.Background(), nil))
+}
+
+type nackDeliveryContextStub struct {
+	rabbitmqamqp.IDeliveryContext
+	discardErr   error
+	discardCalls int
+	onDiscard    func()
+}
+
+func (stub *nackDeliveryContextStub) Discard(context.Context, *amqpgo.Error) error {
+	stub.discardCalls++
+	if stub.onDiscard != nil {
+		stub.onDiscard()
+	}
+	return stub.discardErr
+}
+
+func Test_amqp10provider_Nack(t *testing.T) {
+	t.Run("discards active delivery", func(t *testing.T) {
+		ctx, clientIdentifier := newTestProviderContext(t, "nack")
+		prov := newTestRabbitMQAMQP10Provider()
+		bd := &BrokerDetails{ClientIdentifier: clientIdentifier, ActiveMessages: util.NewConcurrentMap()}
+		delivery := &nackDeliveryContextStub{}
+		bd.ActiveMessages.Add("message-id", &activeDelivery{delivery: delivery})
+		prov.connections.Add(clientIdentifier, bd)
+
+		require.Nil(t, prov.Nack(ctx, "message-id"))
+		assert.Equal(t, 1, delivery.discardCalls)
+		_, ok := bd.ActiveMessages.Get("message-id")
+		assert.False(t, ok)
+	})
+
+	t.Run("preserves replacement active delivery", func(t *testing.T) {
+		ctx, clientIdentifier := newTestProviderContext(t, "nack-replaced")
+		prov := newTestRabbitMQAMQP10Provider()
+		bd := &BrokerDetails{ClientIdentifier: clientIdentifier, ActiveMessages: util.NewConcurrentMap()}
+		replacement := &activeDelivery{delivery: &nackDeliveryContextStub{}}
+		delivery := &nackDeliveryContextStub{onDiscard: func() {
+			bd.ActiveMessages.Add("message-id", replacement)
+		}}
+		bd.ActiveMessages.Add("message-id", &activeDelivery{delivery: delivery})
+		prov.connections.Add(clientIdentifier, bd)
+
+		require.Nil(t, prov.Nack(ctx, "message-id"))
+		assert.Equal(t, 1, delivery.discardCalls)
+		got, ok := bd.ActiveMessages.Get("message-id")
+		require.True(t, ok)
+		assert.Same(t, replacement, got)
+	})
+
+	t.Run("removes active delivery without context", func(t *testing.T) {
+		ctx, clientIdentifier := newTestProviderContext(t, "nack-no-context")
+		prov := newTestRabbitMQAMQP10Provider()
+		bd := &BrokerDetails{ClientIdentifier: clientIdentifier, ActiveMessages: util.NewConcurrentMap()}
+		bd.ActiveMessages.Add("message-id", &activeDelivery{})
+		prov.connections.Add(clientIdentifier, bd)
+
+		err := prov.Nack(ctx, "message-id")
+		require.NotNil(t, err)
+		assert.Equal(t, "Active delivery for message uuid message-id has no delivery context", err.GetMessage())
+		_, ok := bd.ActiveMessages.Get("message-id")
+		assert.False(t, ok)
+	})
+
+	t.Run("reports missing delivery", func(t *testing.T) {
+		ctx, clientIdentifier := newTestProviderContext(t, "nack-missing")
+		prov := newTestRabbitMQAMQP10Provider()
+		prov.connections.Add(clientIdentifier, &BrokerDetails{ClientIdentifier: clientIdentifier, ActiveMessages: util.NewConcurrentMap()})
+
+		err := prov.Nack(ctx, "missing-id")
+		require.NotNil(t, err)
+		assert.Equal(t, "No message with uuid missing-id", err.GetMessage())
+	})
+
+	t.Run("propagates settlement error and removes active delivery", func(t *testing.T) {
+		ctx, clientIdentifier := newTestProviderContext(t, "nack-error")
+		prov := newTestRabbitMQAMQP10Provider()
+		bd := &BrokerDetails{ClientIdentifier: clientIdentifier, ActiveMessages: util.NewConcurrentMap()}
+		delivery := &nackDeliveryContextStub{discardErr: errors.New("settlement failed")}
+		bd.ActiveMessages.Add("message-id", &activeDelivery{delivery: delivery})
+		prov.connections.Add(clientIdentifier, bd)
+
+		err := prov.Nack(ctx, "message-id")
+		require.NotNil(t, err)
+		assert.Equal(t, "settlement failed", err.GetMessage())
+		assert.Equal(t, 1, delivery.discardCalls)
+		_, ok := bd.ActiveMessages.Get("message-id")
+		assert.False(t, ok)
+	})
 }
 
 func Test_amqp10provider_Stats(t *testing.T) {
