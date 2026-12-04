@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	goamqp "github.com/Azure/go-amqp"
 	ramqp "github.com/rabbitmq/rabbitmq-amqp-go-client/pkg/rabbitmqamqp"
 	"github.com/sassoftware/arke/i18n"
 	"github.com/sassoftware/arke/internal/provider"
@@ -17,6 +18,10 @@ import (
 )
 
 const publisherCloseTimeout = 5 * time.Second
+
+// publisherStableCycle is how long a cycle must last before a failure in it no
+// longer counts toward the recovery attempt limit.
+var publisherStableCycle = 10 * time.Second
 
 // publisherAcquireTimeout bounds how long acquirePublisher waits for a usable
 // cycle, matching the wait the server applies in WaitForConnect.
@@ -55,6 +60,12 @@ type PublisherSessionManager struct {
 	changed    chan struct{}
 	stopped    bool
 
+	// recreate is set by reportFailure when the publisher's link is dead.
+	// failureGeneration is the connection generation of the handle that failed.
+	recreate          bool
+	failureGeneration uint64
+	failureWake       chan struct{}
+
 	// closeWG tracks background publisher closes so disconnect and tests can wait.
 	closeWG sync.WaitGroup
 }
@@ -66,6 +77,7 @@ func newPublisherSessionManager(bd *BrokerDetails) *PublisherSessionManager {
 			bd:    bd,
 			state: newSessionStateMachine(),
 		},
+		failureWake: make(chan struct{}, 1),
 	}
 	p.configureStateTransitions()
 	return p
@@ -133,11 +145,20 @@ func (p *PublisherSessionManager) ensurePublisher() (sessionState, *sessionState
 // running only waits for the cycle to end; streams do their own sending.
 func (p *PublisherSessionManager) running() (sessionState, *sessionStateTransitionError) {
 	events := p.events()
+	started := time.Now()
 	for {
 		select {
 		case <-p.ctx.Done():
 			p.endCycle()
 			return sessionStateStopping, nil
+		case <-p.failureWake:
+			if p.hasRecreate() {
+				p.endCycle()
+				if time.Since(started) >= publisherStableCycle {
+					p.resetRecovery()
+				}
+				return sessionStateRecovering, nil
+			}
 		case <-events:
 			if next := p.takeEventAfter(p.connectionGeneration); next != sessionStateNone {
 				p.endCycle()
@@ -148,11 +169,67 @@ func (p *PublisherSessionManager) running() (sessionState, *sessionStateTransiti
 	}
 }
 
-// recovering keeps the publisher: the client library re-attaches its sender
-// link when the connection returns.
+// recovering keeps the publisher by default: the client library re-attaches its
+// sender link when the connection returns. When a send failure marked the link
+// dead and the connection generation did not change since that failure, the
+// library did not re-attach it, so the publisher is replaced.
 func (p *PublisherSessionManager) recovering() (sessionState, *sessionStateTransitionError) {
 	p.endCycle()
-	return p.waitForReconnect(sessionNamePublisher, "")
+	recreate, failureGeneration := p.takeRecreate()
+	next, transitionErr := p.waitForReconnect(sessionNamePublisher, "")
+	if recreate && next == sessionStateStarting && failureGeneration == p.connectionGeneration {
+		p.detachAndClose()
+	}
+	return next, transitionErr
+}
+
+func (p *PublisherSessionManager) hasRecreate() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.recreate
+}
+
+func (p *PublisherSessionManager) takeRecreate() (bool, uint64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	recreate, generation := p.recreate, p.failureGeneration
+	p.recreate = false
+	return recreate, generation
+}
+
+// isDeadLinkError reports whether err means the sender link, its session or its
+// connection is gone, so the publisher cannot send until it is re-attached.
+func isDeadLinkError(err error) bool {
+	var linkErr *goamqp.LinkError
+	var sessionErr *goamqp.SessionError
+	var connErr *goamqp.ConnError
+	return errors.As(err, &linkErr) || errors.As(err, &sessionErr) || errors.As(err, &connErr)
+}
+
+// reportFailure records a send failure seen through h. Only dead-link errors
+// count. Reports from a finished cycle, or repeats within the same cycle, are
+// ignored, so concurrent failures from one dead link cause one recreation.
+func (p *PublisherSessionManager) reportFailure(h *publisherHandle, err error) {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return
+	}
+	if !isDeadLinkError(err) {
+		util.Logger.Debugf("ignoring publish error of type %T for client %s: %v", err, p.bd.ClientIdentifier, err)
+		return
+	}
+	p.mu.Lock()
+	if !p.active || p.epoch != h.epoch || p.recreate {
+		p.mu.Unlock()
+		return
+	}
+	p.recreate = true
+	p.failureGeneration = h.generation
+	p.mu.Unlock()
+	util.Logger.Warn(i18n.PublisherSendFailure, p.bd.ClientIdentifier, fmt.Sprintf("%T", err), err.Error())
+	select {
+	case p.failureWake <- struct{}{}:
+	default:
+	}
 }
 
 func (p *PublisherSessionManager) stopping() (sessionState, *sessionStateTransitionError) {

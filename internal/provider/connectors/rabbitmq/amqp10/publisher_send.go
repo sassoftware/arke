@@ -92,7 +92,7 @@ func (bd *BrokerDetails) publishStream(ctx context.Context, messageChannel <-cha
 		return &pb.Error{Message: err.Error()}
 	}
 	cycleEnded := &pb.Error{Message: errMsgPublisherClosed}
-	callback := bd.publishResultCallback()
+	callback := bd.publishResultCallback(h)
 
 	for {
 		select {
@@ -112,6 +112,7 @@ func (bd *BrokerDetails) publishStream(ctx context.Context, messageChannel <-cha
 					if ctx.Err() != nil {
 						return nil
 					}
+					h.manager.reportFailure(h, err)
 					return &pb.Error{Message: err.Error()}
 				}
 			}
@@ -128,11 +129,12 @@ func (bd *BrokerDetails) publishStream(ctx context.Context, messageChannel <-cha
 
 // publishResultCallback handles broker outcomes after the stream loop has moved
 // on, so it only logs and counts.
-func (bd *BrokerDetails) publishResultCallback() ramqp.PublishAsyncCallback {
+func (bd *BrokerDetails) publishResultCallback(h *publisherHandle) ramqp.PublishAsyncCallback {
 	return func(result *ramqp.PublishResult, err error) {
 		if err != nil {
 			if !errors.Is(err, context.Canceled) {
 				util.Logger.Warn(i18n.ClientPublishError, err.Error(), bd.ClientIdentifier)
+				h.manager.reportFailure(h, err)
 			}
 			return
 		}

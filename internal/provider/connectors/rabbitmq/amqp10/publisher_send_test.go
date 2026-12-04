@@ -5,7 +5,9 @@ package amqp10
 
 import (
 	"context"
+	"errors"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -14,6 +16,7 @@ import (
 	pb "github.com/sassoftware/arke/api"
 	"github.com/sassoftware/arke/internal/provider"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
 
@@ -180,4 +183,120 @@ func Test_PublishReturnsErrorWhenBrokerUnavailable(t *testing.T) {
 	r := startPublish(context.Background(), bd)
 	e := <-r.done
 	require.NotNil(t, e)
+}
+
+// newRecreateBD returns a bd whose NewPublisher hands out the given stubs in order.
+func newRecreateBD(t *testing.T, stubs ...*publisherStub) (*BrokerDetails, *rabbitMQAMQP10ConnectionMock) {
+	t.Helper()
+	bd, conn := newTestPublisherBD(t, stubs[0])
+	conn.ExpectedCalls = nil
+	for _, s := range stubs {
+		conn.On("NewPublisher", mock.Anything, mock.Anything, mock.Anything).Return(s, nil).Once()
+	}
+	return bd, conn
+}
+
+func waitDown(t *testing.T, h *publisherHandle) {
+	t.Helper()
+	select {
+	case <-h.down:
+	case <-time.After(3 * time.Second):
+		t.Fatal("cycle did not end")
+	}
+}
+
+func Test_PublisherFailureRecreatesPublisherAfterSilentRestartFailure(t *testing.T) {
+	first, second := newPublisherStub(false), newPublisherStub(false)
+	bd, conn := newRecreateBD(t, first, second)
+	h, err := bd.acquirePublisher(context.Background())
+	require.NoError(t, err)
+
+	// Concurrent failures from one dead link produce a single recreation.
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			h.manager.reportFailure(h, &goamqp.LinkError{})
+		}()
+	}
+	wg.Wait()
+	waitDown(t, h)
+
+	h2, err := bd.acquirePublisher(context.Background())
+	require.NoError(t, err)
+	assert.Same(t, second, h2.publisher)
+	assert.Equal(t, uint64(2), h2.epoch)
+	h2.manager.waitClosed()
+	assert.True(t, first.closed())
+	assert.False(t, second.closed())
+	conn.AssertNumberOfCalls(t, "NewPublisher", 2)
+}
+
+func Test_PublisherFailureIgnored(t *testing.T) {
+	stub := newPublisherStub(false)
+	bd, conn := newRecreateBD(t, stub)
+	h, err := bd.acquirePublisher(context.Background())
+	require.NoError(t, err)
+
+	for _, e := range []error{errors.New("validation"), context.Canceled, context.DeadlineExceeded, nil} {
+		h.manager.reportFailure(h, e)
+	}
+	assert.False(t, h.manager.hasRecreate())
+
+	stale := *h
+	stale.epoch = h.epoch + 1
+	h.manager.reportFailure(&stale, &goamqp.SessionError{})
+	assert.False(t, h.manager.hasRecreate())
+	select {
+	case <-h.down:
+		t.Fatal("cycle ended")
+	default:
+	}
+	conn.AssertNumberOfCalls(t, "NewPublisher", 1)
+}
+
+func Test_PublisherFailureFromFinishedCycleIgnored(t *testing.T) {
+	bd, _ := newRecreateBD(t, newPublisherStub(false))
+	h, err := bd.acquirePublisher(context.Background())
+	require.NoError(t, err)
+	cyclePublisher(t, bd, h.manager, 2)
+	h.manager.reportFailure(h, &goamqp.ConnError{})
+	assert.False(t, h.manager.hasRecreate())
+}
+
+func Test_PublisherFailureFromOlderGenerationKeepsPublisher(t *testing.T) {
+	stub := newPublisherStub(false)
+	bd, conn := newRecreateBD(t, stub)
+	h, err := bd.acquirePublisher(context.Background())
+	require.NoError(t, err)
+
+	// A failure raced with a reconnect: it carries the generation from before.
+	h.manager.mu.Lock()
+	h.manager.recreate = true
+	h.manager.failureGeneration = h.generation
+	h.manager.mu.Unlock()
+	cyclePublisher(t, bd, h.manager, 2)
+
+	assert.False(t, h.manager.hasRecreate())
+	h2, err := bd.acquirePublisher(context.Background())
+	require.NoError(t, err)
+	assert.Same(t, stub, h2.publisher)
+	assert.False(t, stub.closed())
+	conn.AssertNumberOfCalls(t, "NewPublisher", 1)
+}
+
+func Test_PublishDeadLinkOnSendRecreatesPublisher(t *testing.T) {
+	first, second := newPublisherStub(false), newPublisherStub(false)
+	first.publishFn = func(context.Context, *goamqp.Message, ramqp.PublishAsyncCallback) error {
+		return &goamqp.LinkError{}
+	}
+	bd, _ := newRecreateBD(t, first, second)
+	r := startPublish(context.Background(), bd)
+	r.msgs <- pubMsg(pb.Address_QUEUE, "q", "a")
+	require.NotNil(t, <-r.done)
+
+	r2 := startPublish(context.Background(), bd)
+	assert.Nil(t, r2.send(t, pubMsg(pb.Address_QUEUE, "q", "a")))
+	assert.Len(t, second.sentMessages(), 1)
 }
