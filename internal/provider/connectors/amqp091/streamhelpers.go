@@ -6,9 +6,9 @@ package amqp091
 import (
 	"fmt"
 	"net/url"
-)
 
-const streamPort = 5552
+	rabbitstream "github.com/sassoftware/arke/internal/provider/connectors/rabbitmq/stream"
+)
 
 type CtxKey struct {
 	name string
@@ -28,5 +28,5 @@ func getStreamConnectionString(bd *BrokerDetails) string {
 	return fmt.Sprintf("%s://%s:%s@%s:%d/%s", scheme,
 		url.QueryEscape(cfg.GetCredentials().GetUsername()),
 		url.QueryEscape(cfg.GetCredentials().GetPassword()),
-		cfg.GetHost(), streamPort, url.QueryEscape(tenant))
+		cfg.GetHost(), rabbitstream.Port, url.QueryEscape(tenant))
 }

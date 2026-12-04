@@ -40,7 +40,6 @@ var supportedSourceOptions = map[string]bool{
 	"Offset":            true,
 	"ConsumerGroup":     true,
 }
-var supportedStreamSourceOptions = map[string]bool{"Offset": true, "MessageTTL": true, "ConsumerGroup": true}
 
 func init() {
 	provider.Register(providerName, NewRabbitMQAMQP10Provider)
@@ -242,6 +241,10 @@ func (prov *rabbitMQAMQP10Provider) Subscribe(ctx context.Context, source *pb.So
 	bd, err := prov.getBrokerDetails(ctx)
 	if err != nil {
 		return &pb.Error{Message: err.Error()}
+	}
+	bd.UpdateLastPubSubEvent()
+	if source.GetType() == pb.Source_STREAM {
+		return prov.streamSubscribe(ctx, bd, source, mc)
 	}
 	if err := prov.declareExchange(source.GetAddress(), bd); err != nil {
 		return &pb.Error{Message: err.Error()}

@@ -32,10 +32,7 @@ import (
 )
 
 const providerName string = "amqp091"
-const streamOffsetHeaderName = "x-current-offset"
 const retryCountHeaderName = "x-retry-count"
-const rabbitReceivedTimeHeaderName = "x-opt-rabbitmq-received-time"
-const timeStampInMSHeaderName = "timestamp_in_ms"
 
 const maxPubChannels = 10
 const maxPubPCChannels = 10
@@ -47,7 +44,6 @@ const xMatchAny = "any"
 var supportedSourceOptionsList = []string{"MessageTTL", "DeadLetterAddress", "DeadLetterSubject", "Expires", "Offset", "ConsumerGroup"}
 
 var supportedSourceOptions map[string]bool
-var supportedStreamSourceOptions = map[string]bool{"Offset": true, "MessageTTL": true, "ConsumerGroup": true}
 
 // NewAmqpConn091 allow overriding the connection for mocking in tests
 var NewAmqpConn091 = NewAmqp091Connection
@@ -209,7 +205,7 @@ func (prov *amqp091provider) Ack(ctx context.Context, msgid string) *pb.Error {
 			span.AddEvent("provider acking message")
 
 			err = rm.Ack()
-		case activeStreamMessage:
+		case rabbitstream.ActiveMessage:
 			rm.Ack()
 		}
 	} else {
@@ -260,7 +256,7 @@ func (prov *amqp091provider) Nack(ctx context.Context, msgid string) *pb.Error {
 			span.AddEvent("provider nacking message")
 
 			err = rm.Nack(false)
-		case activeStreamMessage:
+		case rabbitstream.ActiveMessage:
 			rm.Nack()
 		}
 	} else {
@@ -309,7 +305,7 @@ func (prov *amqp091provider) Retry(ctx context.Context, origSource *pb.Source, m
 		attribute.String("messaging.message.id", msgid))
 	if rmu, ok := bd.ActiveMessages.Get(msgid); ok {
 		switch rm := rmu.(type) {
-		case activeStreamMessage:
+		case rabbitstream.ActiveMessage:
 			// We may have work when we manually track offsets
 		case amqp091Message:
 			retrySpan.AddEvent("setting up retry")
@@ -1197,24 +1193,13 @@ func (prov *amqp091provider) queueSubscribe(ctx context.Context, bd *BrokerDetai
 func (prov *amqp091provider) streamSubscribe(ctx context.Context, bd *BrokerDetails, source *pb.Source, messageChannel chan<- *pb.Message) *pb.Error { //nolint:gocognit
 	// Streams have a reduced set of supported options so they
 	// are not validated by server
-	validOptions := supportedStreamSourceOptions
-	unsupported := make([]string, 0)
 	options := source.GetOptions()
-	for option := range options {
-		if _, ok := validOptions[option]; !ok {
-			util.Logger.Info(i18n.ClientUnsupportedSourceOption, option, bd.ClientIdentifier)
-			unsupported = append(unsupported, option)
-		}
+	unsupported, validationErr := rabbitstream.ValidateSubscriptionSource(options, source.GetAutoDelete(), source.GetExclusive())
+	for _, option := range unsupported {
+		util.Logger.Info(i18n.ClientUnsupportedSourceOption, option, bd.ClientIdentifier)
 	}
-
-	if len(unsupported) > 0 {
-		errMsg := fmt.Sprintf("streams do not support the following source options: %s", unsupported)
-		return &pb.Error{Message: errMsg}
-	}
-
-	if source.GetAutoDelete() || source.GetExclusive() {
-		errMsg := "streams do not support AutoDelete or Exclusive"
-		return &pb.Error{Message: errMsg}
+	if validationErr != nil {
+		return &pb.Error{Message: validationErr.Error()}
 	}
 
 	strConnErr := prov.getStreamConnection(bd)
@@ -1231,13 +1216,9 @@ func (prov *amqp091provider) streamSubscribe(ctx context.Context, bd *BrokerDeta
 	if _, ok := opts["Offset"]; ok {
 		offset = opts["Offset"]
 	}
-	var ttl int64
-	if sTTL, ok := opts["MessageTTL"]; ok {
-		val, err := strconv.ParseInt(sTTL, 10, 64)
-		if err != nil {
-			return &pb.Error{Message: "value for MessageTTL option must be a quoted integer"}
-		}
-		ttl = val
+	ttl, err := rabbitstream.ParseMessageTTL(opts)
+	if err != nil {
+		return &pb.Error{Message: err.Error()}
 	}
 
 	if source.GetAddress().GetType() != pb.Address_STREAM {
@@ -1272,13 +1253,7 @@ func (prov *amqp091provider) streamSubscribe(ctx context.Context, bd *BrokerDeta
 
 	handleMessages := func(delivery rabbitstream.Delivery) {
 		messageUUID := util.GenUUID()
-		hdrs := delivery.Message.Headers
-		if hdrs == nil {
-			hdrs = make(map[string]string)
-		}
-		hdrs[streamOffsetHeaderName] = strconv.FormatInt(delivery.Offset, 10)
-
-		addTimeStampHeader(hdrs)
+		hdrs := rabbitstream.AddDeliveryHeaders(delivery.Message.Headers, delivery.Offset)
 
 		data := delivery.Message.Body
 
@@ -1297,7 +1272,7 @@ func (prov *amqp091provider) streamSubscribe(ctx context.Context, bd *BrokerDeta
 			return
 		}
 
-		stm := activeStreamMessage{}
+		stm := rabbitstream.ActiveMessage{}
 		stm.Ack = func() {
 			latch.Decrement()
 			util.Logger.Tracef("Ack of message(%s) on stream %s%s with offset %d", messageUUID, delivery.StreamName, consumerGroup, delivery.Offset)
@@ -1314,8 +1289,13 @@ func (prov *amqp091provider) streamSubscribe(ctx context.Context, bd *BrokerDeta
 		// add the stream message to active messages before we send it to the client to avoid the client
 		// potentially acking before we add it to active messages (can happen in low latency envs
 		bd.ActiveMessages.Add(messageUUID, stm)
-		messageChannel <- m
-		bd.consumed.Add(1)
+		select {
+		case messageChannel <- m:
+			bd.consumed.Add(1)
+		case <-ctx.Done():
+			bd.ActiveMessages.Delete(messageUUID)
+			latch.Decrement()
+		}
 	}
 
 	consumer, consumerErr := bd.StreamConnection.NewConsumer(source.GetName(), consumerName, offset, handleMessages, source.GetSingleActiveConsumer())
@@ -1341,12 +1321,6 @@ func (bd *BrokerDetails) declareStream(name string, ttl int64) error {
 	}
 	bd.EntityTracker().AddStream(name)
 	return nil
-}
-
-func addTimeStampHeader(hdrs map[string]string) {
-	if val, ok := hdrs[rabbitReceivedTimeHeaderName]; ok {
-		hdrs[timeStampInMSHeaderName] = val
-	}
 }
 
 // Disconnect disconnect from the broker
@@ -1743,16 +1717,11 @@ func (bd *BrokerDetails) updateStreamOffsetStat(source *pb.Source, stats *pb.Sou
 }
 
 func (bd *BrokerDetails) getConsumerName(source *pb.Source) (string, *pb.Error) {
-	consumerName := source.GetName()
-	if source.GetSingleActiveConsumer() {
-		if cg, ok := source.GetOptions()["ConsumerGroup"]; ok && cg != "" {
-			consumerName = cg
-		} else {
-			util.Logger.Debugf("%s requested single active consumer on stream %s but source.Options['ConsumerGroup'] was not set",
-				bd.ClientIdentifier, source.GetName())
-			emsg := "single active consumer requested but no ConsumerGroup option set"
-			return "", &pb.Error{Message: emsg}
-		}
+	consumerName, err := rabbitstream.ResolveConsumerName(source.GetName(), source.GetSingleActiveConsumer(), source.GetOptions())
+	if err != nil {
+		util.Logger.Debugf("%s requested single active consumer on stream %s but source.Options['ConsumerGroup'] was not set",
+			bd.ClientIdentifier, source.GetName())
+		return "", &pb.Error{Message: err.Error()}
 	}
 	return consumerName, nil
 }
