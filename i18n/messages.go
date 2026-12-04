@@ -92,6 +92,7 @@ const (
 	TLSCABundleError                          = BundleID + ".error.tls.ca.bundle.log"
 	ConsumerCloseError                        = BundleID + ".error.consumerCloseError.log"
 	ConsumerReceiveError                      = BundleID + ".error.consumerReceiveError.log"
+	PublisherCloseError                       = BundleID + ".error.publisherCloseError.log"
 	ConnectionStateChanged                    = BundleID + ".info.connectionStateChanged.log"
 	SubscribeTransitionError                  = BundleID + ".warn.subscribeTransitionError.log"
 	ConsumerSessionManagerCtxCanceledStopping = BundleID + ".info.ConsumerSessionManagerCtxCanceledStopping.log"

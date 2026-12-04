@@ -54,7 +54,11 @@ type BrokerDetails struct {
 	stateChannel chan *rabbitmqamqp.StateChanged
 	// consumerSessionManagers holds *ConsumerSessionManager values by subscriptionKey.
 	consumerSessionManagers *util.ConcurrentMap
-	// Lock order: bd.Lock, then manager locks, then a manager's transitionMu.
+
+	publisherMu             sync.Mutex
+	publisherSessionManager *PublisherSessionManager
+
+	// Lock order: bd.Lock, then publisherMu, then manager locks, then a manager's transitionMu.
 	lifecycleMu sync.Mutex
 	generation  uint64
 
@@ -160,17 +164,44 @@ func (bd *BrokerDetails) subscribe(ctx context.Context, source *pb.Source, mc ch
 
 // notifySessionManagers forwards a connection state change to every session manager.
 func (bd *BrokerDetails) notifySessionManagers(newState sessionState, generation uint64) {
-	if bd.consumerSessionManagers == nil {
-		return
+	if bd.consumerSessionManagers != nil {
+		for _, name := range bd.consumerSessionManagers.GetList() {
+			m, ok := bd.consumerSessionManagers.Get(name)
+			if !ok {
+				continue
+			}
+			if n, ok := m.(sessionNotifier); ok && n != nil {
+				n.notify(newState, generation)
+			}
+		}
 	}
-	for _, name := range bd.consumerSessionManagers.GetList() {
-		m, ok := bd.consumerSessionManagers.Get(name)
-		if !ok {
-			continue
-		}
-		if n, ok := m.(sessionNotifier); ok && n != nil {
-			n.notify(newState, generation)
-		}
+	if p := bd.currentPublisherSessionManager(); p != nil {
+		p.notify(newState, generation)
+	}
+}
+
+func (bd *BrokerDetails) currentPublisherSessionManager() *PublisherSessionManager {
+	bd.publisherMu.Lock()
+	defer bd.publisherMu.Unlock()
+	return bd.publisherSessionManager
+}
+
+// registerPublisherSessionManager records p unless a manager is already registered.
+func (bd *BrokerDetails) registerPublisherSessionManager(p *PublisherSessionManager) {
+	bd.publisherMu.Lock()
+	defer bd.publisherMu.Unlock()
+	if bd.publisherSessionManager == nil {
+		bd.publisherSessionManager = p
+	}
+}
+
+// clearPublisherSessionManager unregisters p only if it is still the registered
+// manager, so a late Stopping cannot remove a newer one.
+func (bd *BrokerDetails) clearPublisherSessionManager(p *PublisherSessionManager) {
+	bd.publisherMu.Lock()
+	defer bd.publisherMu.Unlock()
+	if bd.publisherSessionManager == p {
+		bd.publisherSessionManager = nil
 	}
 }
 

@@ -22,6 +22,11 @@ type rabbitMQAMQP10ConsumerShim interface {
 	Close(context.Context) error
 }
 
+// rabbitMQAMQP10PublisherShim is the publisher surface the session manager needs.
+type rabbitMQAMQP10PublisherShim interface {
+	Close(context.Context) error
+}
+
 type rabbitMQAMQP10ConnectionShim interface {
 	Close(context.Context) error
 	WatchConnection(ch chan *ramqp.StateChanged) error
@@ -31,6 +36,7 @@ type rabbitMQAMQP10ConnectionShim interface {
 	DeclareQueue(context.Context, ramqp.IQueueSpecification) (*ramqp.AmqpQueueInfo, error)
 	DeclareBind(context.Context, ramqp.IBindingSpecification) (string, error)
 	NewConsumer(ctx context.Context, queueName string, options ramqp.IConsumerOptions) (rabbitMQAMQP10ConsumerShim, error)
+	NewPublisher(ctx context.Context, destination ramqp.ITargetAddress, options ramqp.IPublisherOptions) (rabbitMQAMQP10PublisherShim, error)
 }
 
 // rabbitMQAMQP10Connection A connection to the broker
@@ -126,4 +132,8 @@ func (a *rabbitMQAMQP10Connection) Close(_ context.Context) error {
 
 func (a *rabbitMQAMQP10Connection) NewConsumer(ctx context.Context, queueName string, options ramqp.IConsumerOptions) (rabbitMQAMQP10ConsumerShim, error) {
 	return a.connection.NewConsumer(ctx, queueName, options)
+}
+
+func (a *rabbitMQAMQP10Connection) NewPublisher(ctx context.Context, destination ramqp.ITargetAddress, options ramqp.IPublisherOptions) (rabbitMQAMQP10PublisherShim, error) {
+	return a.connection.NewPublisher(ctx, destination, options)
 }
