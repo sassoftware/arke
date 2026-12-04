@@ -154,6 +154,20 @@ func Test_AMQP10StreamSubscribeDeclareOnlyDeclaresStream(t *testing.T) {
 	assert.Zero(t, bd.ActiveStreams.Load())
 }
 
+func Test_AMQP10StreamSubscribeUpdatesLastPubSubEvent(t *testing.T) {
+	source := newStreamSubscribeSource()
+	source.DeclareOnly = true
+	streamConn := newSubscribeStreamConnectionStub()
+	prov, bd, ctx := newStreamSubscribeFixture(t, streamConn)
+	lastEvent := time.Now().Add(-time.Minute)
+	bd.LastPubSubEvent = lastEvent
+
+	err := prov.Subscribe(ctx, source, nil)
+
+	require.Nil(t, err)
+	assert.True(t, bd.LastPubSubEventTime().After(lastEvent))
+}
+
 func Test_AMQP10StreamSubscribeRejectsInvalidSourceConfiguration(t *testing.T) {
 	for _, tt := range []struct {
 		name         string
@@ -337,7 +351,7 @@ func Test_AMQP10StreamSubscribePassesConsumerSettingsAndDeliversMessages(t *test
 		Message: stream.Message{
 			Body: []byte("event"),
 			Headers: map[string]string{
-				rabbitReceivedTimeHeaderName: "123456",
+				stream.ReceivedTimeHeaderName: "123456",
 			},
 		},
 		StreamName: source.GetName(),
@@ -352,13 +366,13 @@ func Test_AMQP10StreamSubscribePassesConsumerSettingsAndDeliversMessages(t *test
 	}
 	assert.Equal(t, []byte("event"), message.GetBody())
 	assert.Equal(t, source.GetAddress(), message.GetAddress())
-	assert.Equal(t, "42", message.GetHeaders()[streamOffsetHeaderName])
-	assert.Equal(t, "123456", message.GetHeaders()[timeStampInMSHeaderName])
+	assert.Equal(t, "42", message.GetHeaders()[stream.OffsetHeaderName])
+	assert.Equal(t, "123456", message.GetHeaders()[stream.TimestampInMSHeaderName])
 	assert.Equal(t, int64(1), bd.consumed.Load())
 
 	value, ok := bd.ActiveMessages.Get(message.GetUuid())
 	require.True(t, ok)
-	active, ok := value.(activeStreamMessage)
+	active, ok := value.(*stream.ActiveMessage)
 	require.True(t, ok)
 	active.Ack()
 	assert.Equal(t, []storedStreamOffset{{streamName: "events", consumerName: "workers", offset: 42}}, streamConn.storedOffsets)
@@ -371,7 +385,7 @@ func Test_AMQP10StreamSubscribePassesConsumerSettingsAndDeliversMessages(t *test
 	secondMessage := <-messages
 	secondValue, ok := bd.ActiveMessages.Get(secondMessage.GetUuid())
 	require.True(t, ok)
-	secondActive, ok := secondValue.(activeStreamMessage)
+	secondActive, ok := secondValue.(*stream.ActiveMessage)
 	require.True(t, ok)
 	secondActive.Nack()
 	assert.Len(t, streamConn.storedOffsets, 1, "Nack must not store a committed offset")
@@ -386,6 +400,43 @@ func Test_AMQP10StreamSubscribePassesConsumerSettingsAndDeliversMessages(t *test
 	}
 	assert.True(t, consumer.closed)
 	assert.Zero(t, bd.ActiveStreams.Load())
+}
+
+func Test_AMQP10StreamMessageHandlerStopsBlockedDeliveryOnCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	source := newStreamSubscribeSource()
+	source.PrefetchCount = 1
+	streamConn := newSubscribeStreamConnectionStub()
+	bd := &BrokerDetails{
+		CommonBrokerDetails: amqp.CommonBrokerDetails{
+			ActiveMessages: util.NewConcurrentMap(),
+		},
+	}
+	messageChannel := make(chan *pb.Message)
+	handler := streamMessageHandler(ctx, bd, source, streamConn, source.GetName(), messageChannel)
+	done := make(chan struct{})
+	go func() {
+		handler(stream.Delivery{
+			Message:    stream.Message{Body: []byte("event")},
+			StreamName: source.GetName(),
+			Offset:     42,
+		})
+		close(done)
+	}()
+
+	require.Eventually(t, func() bool {
+		return bd.ActiveMessages.Length() == 1
+	}, time.Second, time.Millisecond, "delivery should be registered while forwarding is blocked")
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("stream delivery callback did not stop after cancellation")
+	}
+	assert.Zero(t, bd.ActiveMessages.Length(), "cancelled delivery should not remain active")
+	assert.Zero(t, bd.consumed.Load(), "cancelled delivery should not count as consumed")
 }
 
 func Test_AMQP10StreamSubscribeReturnsConsumerErrors(t *testing.T) {
