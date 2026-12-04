@@ -49,7 +49,7 @@ func (s *publisherStub) closed() bool {
 	}
 }
 
-func newTestPublisherManager(t *testing.T, stub rabbitMQAMQP10PublisherShim) *PublisherSessionManager {
+func newTestPublisherBD(t *testing.T, stub rabbitMQAMQP10PublisherShim) (*BrokerDetails, *rabbitMQAMQP10ConnectionMock) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -60,8 +60,15 @@ func newTestPublisherManager(t *testing.T, stub rabbitMQAMQP10PublisherShim) *Pu
 		ClientIdentifier:        testPublisherClient,
 		Connection:              connection,
 		consumerSessionManagers: util.NewConcurrentMap(),
+		provider:                waitForConnectProviderStub{wait: func(context.Context) bool { return true }},
 	}
 	bd.setConnectionState(provider.CONNECTED)
+	return bd, connection
+}
+
+func newTestPublisherManager(t *testing.T, stub rabbitMQAMQP10PublisherShim) *PublisherSessionManager {
+	t.Helper()
+	bd, _ := newTestPublisherBD(t, stub)
 	return newPublisherSessionManager(bd)
 }
 
@@ -199,4 +206,178 @@ func Test_PublisherSessionManagerEndCycleIsIdempotent(t *testing.T) {
 	p.startCycle()
 	p.endCycle()
 	assert.NotPanics(t, p.endCycle)
+}
+
+func Test_AcquirePublisherConcurrentFirstCallsCreateOneManager(t *testing.T) {
+	bd, connection := newTestPublisherBD(t, newPublisherStub(false))
+
+	const callers = 20
+	handles := make([]*publisherHandle, callers)
+	var wg sync.WaitGroup
+	for i := range callers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			h, err := bd.acquirePublisher(context.Background())
+			assert.NoError(t, err)
+			handles[i] = h
+		}()
+	}
+	wg.Wait()
+
+	connection.AssertNumberOfCalls(t, "NewPublisher", 1)
+	for _, h := range handles {
+		require.NotNil(t, h)
+		assert.Same(t, handles[0].manager, h.manager)
+		assert.Equal(t, uint64(1), h.epoch)
+	}
+	bd.notifySessionManagers(sessionStateStopping, 0)
+}
+
+func Test_AcquirePublisherRefusesWhenBrokerUnavailable(t *testing.T) {
+	t.Run("disconnect requested", func(t *testing.T) {
+		bd, _ := newTestPublisherBD(t, newPublisherStub(false))
+		bd.ClientDisconnect.Store(true)
+		_, err := bd.acquirePublisher(context.Background())
+		assert.ErrorIs(t, err, errPublisherUnavailable)
+		assert.Nil(t, bd.currentPublisherSessionManager())
+	})
+	for name, state := range map[string]uint32{"closed": provider.CLOSED, "disconnected": provider.DISCONNECTED} {
+		t.Run(name, func(t *testing.T) {
+			bd, _ := newTestPublisherBD(t, newPublisherStub(false))
+			bd.setConnectionState(state)
+			_, err := bd.acquirePublisher(context.Background())
+			assert.ErrorIs(t, err, errPublisherUnavailable)
+		})
+	}
+}
+
+func Test_AcquirePublisherWaitIsBounded(t *testing.T) {
+	newConnecting := func(t *testing.T) *BrokerDetails {
+		bd, _ := newTestPublisherBD(t, newPublisherStub(false))
+		bd.provider = waitForConnectProviderStub{wait: func(ctx context.Context) bool {
+			<-ctx.Done()
+			return false
+		}}
+		bd.setConnectionState(provider.CONNECTING)
+		return bd
+	}
+
+	t.Run("ctx", func(t *testing.T) {
+		bd := newConnecting(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		_, err := bd.acquirePublisher(ctx)
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+	})
+	t.Run("connect timeout", func(t *testing.T) {
+		old := publisherAcquireTimeout
+		publisherAcquireTimeout = 50 * time.Millisecond
+		t.Cleanup(func() { publisherAcquireTimeout = old })
+		bd := newConnecting(t)
+		_, err := bd.acquirePublisher(context.Background())
+		assert.ErrorIs(t, err, errPublisherAcquireTimeout)
+	})
+}
+
+func Test_AcquirePublisherReplacesStoppedManager(t *testing.T) {
+	bd, connection := newTestPublisherBD(t, newPublisherStub(false))
+	first, err := bd.acquirePublisher(context.Background())
+	require.NoError(t, err)
+
+	bd.notifySessionManagers(sessionStateStopping, 0)
+	select {
+	case <-first.down:
+	case <-time.After(2 * time.Second):
+		t.Fatal("cycle did not end")
+	}
+	require.Eventually(t, first.manager.isStopped, 2*time.Second, time.Millisecond)
+
+	second, err := bd.acquirePublisher(context.Background())
+	require.NoError(t, err)
+	assert.NotSame(t, first.manager, second.manager)
+	connection.AssertNumberOfCalls(t, "NewPublisher", 2)
+	bd.notifySessionManagers(sessionStateStopping, 0)
+}
+
+// cyclePublisher drives one Running -> Recovering -> Running cycle.
+func cyclePublisher(t *testing.T, bd *BrokerDetails, p *PublisherSessionManager, wantEpoch uint64) {
+	t.Helper()
+	generation := bd.setConnectionState(provider.CONNECTING)
+	bd.notifySessionManagers(sessionStateRecovering, generation)
+	bd.setConnectionState(provider.CONNECTED)
+	require.Eventually(t, func() bool {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return p.active && p.epoch == wantEpoch
+	}, 5*time.Second, time.Millisecond)
+}
+
+func Test_AcquirePublisherWaitsThroughRecoveryAndIssuesNewCycle(t *testing.T) {
+	bd, _ := newTestPublisherBD(t, newPublisherStub(false))
+	first, err := bd.acquirePublisher(context.Background())
+	require.NoError(t, err)
+
+	generation := bd.setConnectionState(provider.CONNECTING)
+	bd.notifySessionManagers(sessionStateRecovering, generation)
+	select {
+	case <-first.down:
+	case <-time.After(2 * time.Second):
+		t.Fatal("cycle did not end")
+	}
+	bd.setConnectionState(provider.CONNECTED)
+
+	second, err := bd.acquirePublisher(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, uint64(2), second.epoch)
+	assert.Greater(t, second.generation, first.generation)
+	select {
+	case <-second.down:
+		t.Fatal("new handle must have an open down")
+	default:
+	}
+	bd.notifySessionManagers(sessionStateStopping, 0)
+}
+
+func Test_AcquirePublisherNeverIssuesHandleWithClosedDown(t *testing.T) {
+	bd, _ := newTestPublisherBD(t, newPublisherStub(false))
+	first, err := bd.acquirePublisher(context.Background())
+	require.NoError(t, err)
+	p := first.manager
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				h, err := bd.acquirePublisher(context.Background())
+				if !assert.NoError(t, err) {
+					return
+				}
+				assert.NotNil(t, h.down)
+				assert.NotZero(t, h.epoch)
+				select {
+				case <-h.down:
+					// Only legitimate if the cycle ended after the handle was issued.
+					p.mu.Lock()
+					assert.True(t, !p.active || p.epoch != h.epoch)
+					p.mu.Unlock()
+				default:
+				}
+			}
+		}()
+	}
+	for epoch := uint64(2); epoch <= 4; epoch++ {
+		cyclePublisher(t, bd, p, epoch)
+	}
+	close(stop)
+	wg.Wait()
+	bd.notifySessionManagers(sessionStateStopping, 0)
 }

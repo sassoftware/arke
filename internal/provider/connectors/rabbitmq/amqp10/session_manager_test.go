@@ -170,12 +170,12 @@ func Test_SessionManager_waitForReconnect(t *testing.T) {
 		s := newTestSessionManager(context.Background(), provider.CONNECTED)
 		s.recoveryAttempts = maxRecoveryAttempts - 1
 
-		next, err := s.waitForReconnect(sessionNameConsumer, "")
+		next, err := s.waitForReconnect(sessionNamePublisher, "")
 
 		require.NotNil(t, err)
 		assert.Equal(t, sessionStateStopping, next)
 		assert.Equal(t, "publisher recovery attempts exhausted", err.msg)
-		assert.Equal(t, sessionNameConsumer, err.name)
+		assert.Equal(t, sessionNamePublisher, err.name)
 		assert.Empty(t, err.target)
 		assert.Equal(t, testSubscriptionClient, err.clientIdentifier)
 	})

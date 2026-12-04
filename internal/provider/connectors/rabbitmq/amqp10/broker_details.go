@@ -180,6 +180,56 @@ func (bd *BrokerDetails) notifySessionManagers(newState sessionState, generation
 	}
 }
 
+// acquirePublisher returns a handle for the shared publisher, creating and
+// starting the manager on first use. The manager runs on bd.ctx, never the
+// caller's ctx, so one stream ending cannot stop the publisher for the others.
+func (bd *BrokerDetails) acquirePublisher(ctx context.Context) (*publisherHandle, error) {
+	// A manager that stops between get-or-create and the wait gets one retry.
+	var err error
+	for range 2 {
+		var p *PublisherSessionManager
+		if p, err = bd.getOrCreatePublisherSessionManager(); err != nil {
+			return nil, err
+		}
+		var h *publisherHandle
+		if h, err = p.waitHandle(ctx); err == nil {
+			return h, nil
+		}
+		if !errors.Is(err, errPublisherManagerStopped) {
+			return nil, err
+		}
+	}
+	return nil, err
+}
+
+// getOrCreatePublisherSessionManager returns the registered manager or starts a
+// new one, replacing a manager that has already stopped.
+func (bd *BrokerDetails) getOrCreatePublisherSessionManager() (*PublisherSessionManager, error) {
+	bd.Lock()
+	defer bd.Unlock()
+	state := bd.State.Load()
+	if bd.ClientDisconnect.Load() || state == provider.CLOSED || state == provider.DISCONNECTED ||
+		(bd.ctx != nil && bd.ctx.Err() != nil) {
+		return nil, errPublisherUnavailable
+	}
+
+	bd.publisherMu.Lock()
+	defer bd.publisherMu.Unlock()
+	if p := bd.publisherSessionManager; p != nil && !p.isStopped() {
+		return p, nil
+	}
+	p := newPublisherSessionManager(bd)
+	bd.publisherSessionManager = p
+	// running() blocks inside the transition, so it needs its own goroutine.
+	go func() {
+		if err := p.state.transitionState(sessionStateStarting); err != nil {
+			util.Logger.Debugf("publisher session manager ended: %v", err)
+		}
+		p.markStopped()
+	}()
+	return p, nil
+}
+
 func (bd *BrokerDetails) currentPublisherSessionManager() *PublisherSessionManager {
 	bd.publisherMu.Lock()
 	defer bd.publisherMu.Unlock()

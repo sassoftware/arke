@@ -5,16 +5,38 @@ package amqp10
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
 
 	ramqp "github.com/rabbitmq/rabbitmq-amqp-go-client/pkg/rabbitmqamqp"
 	"github.com/sassoftware/arke/i18n"
+	"github.com/sassoftware/arke/internal/provider"
 	"github.com/sassoftware/arke/internal/util"
 )
 
 const publisherCloseTimeout = 5 * time.Second
+
+// publisherAcquireTimeout bounds how long acquirePublisher waits for a usable
+// cycle, matching the wait the server applies in WaitForConnect.
+var publisherAcquireTimeout = provider.CONNECTTIMEOUT * time.Second
+
+var (
+	errPublisherManagerStopped = errors.New("publisher session manager stopped")
+	errPublisherUnavailable    = errors.New("publisher is unavailable: broker connection is closed or disconnected")
+	errPublisherAcquireTimeout = errors.New("timed out waiting for the publisher to become available")
+)
+
+// publisherHandle is what a stream needs to send during one cycle. It is issued
+// only while the cycle is active and must not be reused once down is closed.
+type publisherHandle struct {
+	publisher  rabbitMQAMQP10PublisherShim
+	epoch      uint64
+	generation uint64
+	down       <-chan struct{}
+	manager    *PublisherSessionManager
+}
 
 // PublisherSessionManager owns the broker's single anonymous publisher on top of
 // the shared SessionManager. It never reads messages: streams send through
@@ -31,6 +53,7 @@ type PublisherSessionManager struct {
 	down       chan struct{}
 	generation uint64
 	changed    chan struct{}
+	stopped    bool
 
 	// closeWG tracks background publisher closes so disconnect and tests can wait.
 	closeWG sync.WaitGroup
@@ -135,6 +158,7 @@ func (p *PublisherSessionManager) recovering() (sessionState, *sessionStateTrans
 func (p *PublisherSessionManager) stopping() (sessionState, *sessionStateTransitionError) {
 	p.endCycle()
 	p.detachAndClose()
+	p.markStopped()
 	// Only remove our own entry; a newer manager may now own the field.
 	p.bd.clearPublisherSessionManager(p)
 	return sessionStateStopped, nil
@@ -183,6 +207,66 @@ func (p *PublisherSessionManager) activeSignal() <-chan struct{} {
 		p.changed = make(chan struct{})
 	}
 	return p.changed
+}
+
+// markStopped records that this manager will never run again and wakes
+// anything waiting for a handle.
+func (p *PublisherSessionManager) markStopped() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.stopped {
+		return
+	}
+	p.stopped = true
+	p.signalChangedLocked()
+}
+
+func (p *PublisherSessionManager) isStopped() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.stopped
+}
+
+// waitHandle returns a handle for the current cycle, waiting while the manager
+// is starting or recovering. The wait is bounded by ctx and
+// publisherAcquireTimeout. It waits on the active-change signal rather than the
+// state machine, which can already read Running while no cycle is active.
+func (p *PublisherSessionManager) waitHandle(ctx context.Context) (*publisherHandle, error) {
+	timer := time.NewTimer(publisherAcquireTimeout)
+	defer timer.Stop()
+	for {
+		p.mu.Lock()
+		if p.active && p.publisher != nil {
+			h := &publisherHandle{
+				publisher:  p.publisher,
+				epoch:      p.epoch,
+				generation: p.generation,
+				down:       p.down,
+				manager:    p,
+			}
+			p.mu.Unlock()
+			return h, nil
+		}
+		if p.stopped {
+			p.mu.Unlock()
+			return nil, errPublisherManagerStopped
+		}
+		// Taken under the same lock as the checks, so a change after Unlock
+		// has already closed this channel.
+		if p.changed == nil {
+			p.changed = make(chan struct{})
+		}
+		signal := p.changed
+		p.mu.Unlock()
+
+		select {
+		case <-signal:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-timer.C:
+			return nil, errPublisherAcquireTimeout
+		}
+	}
 }
 
 // detachAndClose removes the publisher so nothing can reach it, then closes it
