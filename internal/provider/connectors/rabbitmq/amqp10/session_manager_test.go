@@ -113,7 +113,7 @@ func Test_SessionManager_waitForReconnect(t *testing.T) {
 		s.bd.setConnectionState(provider.CONNECTING)
 		s.bd.setConnectionState(provider.CONNECTED)
 
-		next, err := s.waitForReconnect("publisher", "")
+		next, err := s.waitForReconnect(sessionNameConsumer, "")
 
 		assert.Nil(t, err)
 		assert.Equal(t, sessionStateStarting, next)
@@ -126,7 +126,7 @@ func Test_SessionManager_waitForReconnect(t *testing.T) {
 		cancel()
 		s := newTestSessionManager(ctx, provider.CONNECTED)
 
-		next, err := s.waitForReconnect("consumer", "q")
+		next, err := s.waitForReconnect(sessionNameConsumer, "q")
 
 		assert.Nil(t, err)
 		assert.Equal(t, sessionStateStopping, next)
@@ -136,7 +136,7 @@ func Test_SessionManager_waitForReconnect(t *testing.T) {
 		s := newTestSessionManager(context.Background(), provider.CONNECTED)
 		s.bd.ClientDisconnect.Store(true)
 
-		next, err := s.waitForReconnect("consumer", "q")
+		next, err := s.waitForReconnect(sessionNameConsumer, "q")
 
 		assert.Nil(t, err)
 		assert.Equal(t, sessionStateStopping, next)
@@ -146,7 +146,7 @@ func Test_SessionManager_waitForReconnect(t *testing.T) {
 		s := newTestSessionManager(context.Background(), provider.CONNECTED)
 		s.notify(sessionStateStopping, 0)
 
-		next, err := s.waitForReconnect("consumer", "q")
+		next, err := s.waitForReconnect(sessionNameConsumer, "q")
 
 		assert.Nil(t, err)
 		assert.Equal(t, sessionStateStopping, next)
@@ -158,7 +158,7 @@ func Test_SessionManager_waitForReconnect(t *testing.T) {
 		connectedAfterWait(s)
 		s.notify(sessionStateRecovering, 5)
 
-		next, err := s.waitForReconnect("consumer", "q")
+		next, err := s.waitForReconnect(sessionNameConsumer, "q")
 
 		assert.Nil(t, err)
 		assert.Equal(t, sessionStateStarting, next)
@@ -170,12 +170,12 @@ func Test_SessionManager_waitForReconnect(t *testing.T) {
 		s := newTestSessionManager(context.Background(), provider.CONNECTED)
 		s.recoveryAttempts = maxRecoveryAttempts - 1
 
-		next, err := s.waitForReconnect("publisher", "")
+		next, err := s.waitForReconnect(sessionNameConsumer, "")
 
 		require.NotNil(t, err)
 		assert.Equal(t, sessionStateStopping, next)
 		assert.Equal(t, "publisher recovery attempts exhausted", err.msg)
-		assert.Equal(t, "publisher", err.name)
+		assert.Equal(t, sessionNameConsumer, err.name)
 		assert.Empty(t, err.target)
 		assert.Equal(t, testSubscriptionClient, err.clientIdentifier)
 	})
@@ -183,10 +183,10 @@ func Test_SessionManager_waitForReconnect(t *testing.T) {
 	t.Run("attempts exhausted returns last recovery error", func(t *testing.T) {
 		s := newTestSessionManager(context.Background(), provider.CONNECTED)
 		s.recoveryAttempts = maxRecoveryAttempts - 1
-		last := &sessionStateTransitionError{err: errors.New("boom"), name: "consumer", target: "q"}
+		last := &sessionStateTransitionError{err: errors.New("boom"), name: sessionNameConsumer, target: "q"}
 		s.lastRecoveryError = last
 
-		next, err := s.waitForReconnect("consumer", "q")
+		next, err := s.waitForReconnect(sessionNameConsumer, "q")
 
 		assert.Equal(t, sessionStateStopping, next)
 		assert.Same(t, last, err)
@@ -196,12 +196,12 @@ func Test_SessionManager_waitForReconnect(t *testing.T) {
 		s := newTestSessionManager(context.Background(), provider.CONNECTING)
 		s.bd.provider = waitForConnectProviderStub{wait: func(context.Context) bool { return false }}
 
-		next, err := s.waitForReconnect("consumer", "my-queue")
+		next, err := s.waitForReconnect(sessionNameConsumer, "my-queue")
 
 		require.NotNil(t, err)
 		assert.Equal(t, sessionStateStopping, next)
 		assert.Equal(t, "failed to recover broker connection", err.msg)
-		assert.Equal(t, "consumer", err.name)
+		assert.Equal(t, sessionNameConsumer, err.name)
 		assert.Equal(t, "my-queue", err.target)
 		assert.EqualError(t, err.err, "broker connection is unavailable")
 	})
@@ -209,7 +209,7 @@ func Test_SessionManager_waitForReconnect(t *testing.T) {
 	t.Run("nil provider is treated as unavailable", func(t *testing.T) {
 		s := newTestSessionManager(context.Background(), provider.CONNECTING)
 
-		next, err := s.waitForReconnect("consumer", "q")
+		next, err := s.waitForReconnect(sessionNameConsumer, "q")
 
 		require.NotNil(t, err)
 		assert.Equal(t, sessionStateStopping, next)
@@ -222,7 +222,7 @@ func Test_SessionManager_waitForReconnect(t *testing.T) {
 			return true
 		}}
 
-		next, err := s.waitForReconnect("consumer", "q")
+		next, err := s.waitForReconnect(sessionNameConsumer, "q")
 
 		require.NotNil(t, err)
 		assert.Equal(t, sessionStateStopping, next)
