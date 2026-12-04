@@ -252,7 +252,7 @@ func Test_BrokerDetails_waitWhileConnecting(t *testing.T) {
 
 func Test_BrokerDetails_watchConnection(t *testing.T) {
 	t.Run("sets state to connected when the broker reports open", func(t *testing.T) {
-		bd := &BrokerDetails{stateChannel: make(chan *rabbitmqamqp.StateChanged, 1), subscriptions: util.NewConcurrentMap()}
+		bd := &BrokerDetails{stateChannel: make(chan *rabbitmqamqp.StateChanged, 1), consumerSessionManagers: util.NewConcurrentMap()}
 
 		go bd.watchConnection()
 		bd.stateChannel <- &rabbitmqamqp.StateChanged{From: &rabbitmqamqp.StateClosed{}, To: &rabbitmqamqp.StateOpen{}}
@@ -262,7 +262,7 @@ func Test_BrokerDetails_watchConnection(t *testing.T) {
 	})
 
 	t.Run("sets state to connecting when the broker reports reconnecting", func(t *testing.T) {
-		bd := &BrokerDetails{stateChannel: make(chan *rabbitmqamqp.StateChanged, 1), subscriptions: util.NewConcurrentMap()}
+		bd := &BrokerDetails{stateChannel: make(chan *rabbitmqamqp.StateChanged, 1), consumerSessionManagers: util.NewConcurrentMap()}
 
 		go bd.watchConnection()
 		bd.stateChannel <- &rabbitmqamqp.StateChanged{From: &rabbitmqamqp.StateClosed{}, To: &rabbitmqamqp.StateReconnecting{}}
@@ -272,7 +272,7 @@ func Test_BrokerDetails_watchConnection(t *testing.T) {
 	})
 
 	t.Run("sets state to closed and exits when the broker reports closed", func(t *testing.T) {
-		bd := &BrokerDetails{stateChannel: make(chan *rabbitmqamqp.StateChanged, 1), subscriptions: util.NewConcurrentMap()}
+		bd := &BrokerDetails{stateChannel: make(chan *rabbitmqamqp.StateChanged, 1), consumerSessionManagers: util.NewConcurrentMap()}
 
 		go bd.watchConnection()
 		bd.stateChannel <- &rabbitmqamqp.StateChanged{From: &rabbitmqamqp.StateOpen{}, To: &rabbitmqamqp.StateClosed{}}
@@ -282,7 +282,7 @@ func Test_BrokerDetails_watchConnection(t *testing.T) {
 	})
 
 	t.Run("sets state to closed and exits when the broker reports closing", func(t *testing.T) {
-		bd := &BrokerDetails{stateChannel: make(chan *rabbitmqamqp.StateChanged, 1), subscriptions: util.NewConcurrentMap()}
+		bd := &BrokerDetails{stateChannel: make(chan *rabbitmqamqp.StateChanged, 1), consumerSessionManagers: util.NewConcurrentMap()}
 
 		go bd.watchConnection()
 		bd.stateChannel <- &rabbitmqamqp.StateChanged{From: &rabbitmqamqp.StateOpen{}, To: &rabbitmqamqp.StateClosing{}}
@@ -292,9 +292,9 @@ func Test_BrokerDetails_watchConnection(t *testing.T) {
 	})
 
 	t.Run("closed with an error recovers and keeps watching", func(t *testing.T) {
-		sub := &Subscription{}
-		bd := &BrokerDetails{stateChannel: make(chan *rabbitmqamqp.StateChanged, 3), subscriptions: util.NewConcurrentMap()}
-		bd.subscriptions.Add("sub", sub)
+		sub := &ConsumerSessionManager{}
+		bd := &BrokerDetails{stateChannel: make(chan *rabbitmqamqp.StateChanged, 3), consumerSessionManagers: util.NewConcurrentMap()}
+		bd.consumerSessionManagers.Add("sub", sub)
 		bd.setConnectionState(provider.CONNECTED)
 		done := make(chan struct{})
 		go func() {
@@ -313,7 +313,7 @@ func Test_BrokerDetails_watchConnection(t *testing.T) {
 			return state == provider.CONNECTED && generation == 1
 		}, time.Second, 10*time.Millisecond)
 		event, _ := sub.takePendingEvent()
-		assert.Equal(t, subscribeStateRecovering, event)
+		assert.Equal(t, sessionStateRecovering, event)
 		select {
 		case <-done:
 			t.Fatal("watcher exited on a recoverable close")
@@ -329,16 +329,16 @@ func Test_BrokerDetails_watchConnection(t *testing.T) {
 			"attempts exhausted": closedWithError(rabbitmqamqp.ErrMaxReconnectAttemptsReached),
 		} {
 			t.Run(name, func(t *testing.T) {
-				sub := &Subscription{}
-				bd := &BrokerDetails{stateChannel: make(chan *rabbitmqamqp.StateChanged, 1), subscriptions: util.NewConcurrentMap()}
-				bd.subscriptions.Add("sub", sub)
+				sub := &ConsumerSessionManager{}
+				bd := &BrokerDetails{stateChannel: make(chan *rabbitmqamqp.StateChanged, 1), consumerSessionManagers: util.NewConcurrentMap()}
+				bd.consumerSessionManagers.Add("sub", sub)
 				bd.stateChannel <- &rabbitmqamqp.StateChanged{From: &rabbitmqamqp.StateOpen{}, To: to}
 
 				bd.watchConnection()
 
 				assert.Equal(t, uint32(provider.CLOSED), bd.State.Load())
 				event, _ := sub.takePendingEvent()
-				assert.Equal(t, subscribeStateStopping, event)
+				assert.Equal(t, sessionStateStopping, event)
 			})
 		}
 	})
@@ -372,20 +372,20 @@ func Test_isRecoverableClose(t *testing.T) {
 	assert.True(t, isRecoverableClose(errors.New("connection forced")))
 }
 
-func Test_BrokerDetails_notifySubscriptions(t *testing.T) {
-	first := &Subscription{}
-	second := &Subscription{}
+func Test_BrokerDetails_notifySessionManagers(t *testing.T) {
+	first := &ConsumerSessionManager{}
+	second := &ConsumerSessionManager{}
 	subscriptions := util.NewConcurrentMap()
 	subscriptions.Add("first", first)
 	subscriptions.Add("second", second)
 	subscriptions.Add("not-a-subscription", "ignored")
 	subscriptions.Add("nil", nil)
-	bd := &BrokerDetails{subscriptions: subscriptions}
+	bd := &BrokerDetails{consumerSessionManagers: subscriptions}
 
-	bd.notifySubscriptions(subscribeStateStopping, 0)
+	bd.notifySessionManagers(sessionStateStopping, 0)
 
 	firstEvent, _ := first.takePendingEvent()
 	secondEvent, _ := second.takePendingEvent()
-	assert.Equal(t, subscribeStateStopping, firstEvent)
-	assert.Equal(t, subscribeStateStopping, secondEvent)
+	assert.Equal(t, sessionStateStopping, firstEvent)
+	assert.Equal(t, sessionStateStopping, secondEvent)
 }
