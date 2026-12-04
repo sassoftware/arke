@@ -24,6 +24,7 @@ type rabbitMQAMQP10ConsumerShim interface {
 
 // rabbitMQAMQP10PublisherShim is the publisher surface the session manager needs.
 type rabbitMQAMQP10PublisherShim interface {
+	PublishAsync(ctx context.Context, message *goamqp.Message, callback ramqp.PublishAsyncCallback) error
 	Close(context.Context) error
 }
 

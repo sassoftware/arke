@@ -581,9 +581,6 @@ func Test_amqp10provider_WaitForConnect(t *testing.T) {
 func Test_amqp10provider_StubbedMethods(t *testing.T) {
 	prov := newTestRabbitMQAMQP10Provider()
 
-	// TODO: Issue 199 - delete
-	assert.Nil(t, prov.Publish(context.Background(), nil, nil))
-
 	// TODO: Issue 200 - delete
 	assert.Nil(t, prov.PublishOne(context.Background(), nil))
 

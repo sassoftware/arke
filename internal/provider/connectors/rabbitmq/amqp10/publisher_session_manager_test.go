@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	goamqp "github.com/Azure/go-amqp"
+	ramqp "github.com/rabbitmq/rabbitmq-amqp-go-client/pkg/rabbitmqamqp"
 	"github.com/sassoftware/arke/internal/provider"
 	"github.com/sassoftware/arke/internal/util"
 	"github.com/stretchr/testify/assert"
@@ -22,6 +24,10 @@ type publisherStub struct {
 	closeStarted chan struct{}
 	release      chan struct{}
 	once         sync.Once
+
+	mu        sync.Mutex
+	sent      []*goamqp.Message
+	publishFn func(context.Context, *goamqp.Message, ramqp.PublishAsyncCallback) error
 }
 
 func newPublisherStub(blockClose bool) *publisherStub {
@@ -30,6 +36,24 @@ func newPublisherStub(blockClose bool) *publisherStub {
 		s.release = make(chan struct{})
 	}
 	return s
+}
+
+func (s *publisherStub) PublishAsync(ctx context.Context, msg *goamqp.Message, cb ramqp.PublishAsyncCallback) error {
+	s.mu.Lock()
+	s.sent = append(s.sent, msg)
+	fn := s.publishFn
+	s.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, msg, cb)
+	}
+	go cb(&ramqp.PublishResult{Outcome: &ramqp.StateAccepted{}, Message: msg}, nil)
+	return nil
+}
+
+func (s *publisherStub) sentMessages() []*goamqp.Message {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]*goamqp.Message(nil), s.sent...)
 }
 
 func (s *publisherStub) Close(context.Context) error {
