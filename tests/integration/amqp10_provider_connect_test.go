@@ -233,6 +233,116 @@ func Test_AMQP10ProviderSubscribeRecoversFromBrokerClose(t *testing.T) {
 		5*time.Second, 200*time.Millisecond, "Disconnect left a broker connection open")
 }
 
+func Test_AMQP10ProviderPublish(t *testing.T) {
+	f := newAMQP10SubscribeFixture(t, 30*time.Second)
+	f.waitForQueue()
+	pub := f.startPublishLoop()
+
+	require.True(t, pub.send(f.topicMessage("via-exchange")), "publish to the exchange failed")
+	f.expectMessage("via-exchange", 15*time.Second)
+
+	queueMsg := &pb.Message{
+		Address: &pb.Address{Name: f.source.GetName(), Type: pb.Address_QUEUE, Subjects: []string{"unused"}},
+		Body:    []byte("via-queue"),
+	}
+	require.True(t, pub.send(queueMsg), "publish to the queue failed")
+	f.expectMessage("via-queue", 15*time.Second)
+
+	// A message that fails validation gets one error and the stream keeps working.
+	confirm := f.topicMessage("confirm")
+	confirm.Confirm = true
+	assert.False(t, pub.send(confirm))
+	require.True(t, pub.send(f.topicMessage("after-invalid")))
+	f.expectMessage("after-invalid", 15*time.Second)
+}
+
+func Test_AMQP10ProviderPublishRecoversFromBrokerClose(t *testing.T) {
+	f := newAMQP10SubscribeFixture(t, 90*time.Second)
+	f.waitForQueue()
+	pub := f.startPublishLoop()
+	require.True(t, pub.send(f.topicMessage("before-drop")))
+	f.expectMessage("before-drop", 15*time.Second)
+
+	closed := f.closeBrokerConnection()
+
+	// Like a client, retry until the publisher is back; the library waits at
+	// least 5s before its first reconnect attempt.
+	require.Eventually(t, func() bool { return pub.send(f.topicMessage("after-drop")) },
+		60*time.Second, 500*time.Millisecond, "publish did not recover after the broker closed the connection")
+	require.Eventually(t, func() bool {
+		for _, name := range f.brokerConnections() {
+			if !slices.Contains(closed, name) {
+				return true
+			}
+		}
+		return false
+	}, 10*time.Second, 200*time.Millisecond, "client did not reconnect")
+	f.expectMessage("after-drop", 30*time.Second, "before-drop")
+}
+
+// publishLoop mimics the server: it calls Publish again after an error return,
+// after WaitForConnect. Returned errors are kept apart from per-message results.
+type publishLoop struct {
+	f        *amqp10SubscribeFixture
+	messages chan *pb.Message
+	results  chan *pb.Error
+}
+
+func (f *amqp10SubscribeFixture) startPublishLoop() *publishLoop {
+	p := &publishLoop{f: f, messages: make(chan *pb.Message), results: make(chan *pb.Error, 1)}
+	// Publish keeps failing once the client is disconnected; stop with the test.
+	ctx, cancel := context.WithCancel(f.ctx)
+	f.t.Cleanup(cancel)
+	go func() {
+		for ctx.Err() == nil {
+			perr := f.prov.Publish(ctx, p.messages, p.results)
+			if perr == nil {
+				return
+			}
+			if ctx.Err() == nil {
+				f.t.Logf("Publish returned: %s", perr.GetMessage())
+			}
+			if !f.prov.WaitForConnect(ctx) {
+				return
+			}
+		}
+	}()
+	return p
+}
+
+// send reports whether the message was published without error. A false result
+// with a closed cycle simply means the caller should retry.
+func (p *publishLoop) send(msg *pb.Message) bool {
+	select {
+	case p.messages <- msg:
+	case <-time.After(5 * time.Second):
+		return false
+	}
+	select {
+	case perr := <-p.results:
+		return perr == nil
+	case <-time.After(5 * time.Second):
+		return false
+	}
+}
+
+func (f *amqp10SubscribeFixture) topicMessage(payload string) *pb.Message {
+	return &pb.Message{
+		Address: &pb.Address{Name: f.exchange, Type: pb.Address_TOPIC, Subjects: f.source.GetAddress().GetSubjects()},
+		Body:    []byte(payload),
+	}
+}
+
+// waitForQueue waits for Subscribe to declare the exchange and queue.
+func (f *amqp10SubscribeFixture) waitForQueue() {
+	f.t.Helper()
+	require.Eventually(f.t, func() bool {
+		_, status, err := f.managementRequest(http.MethodGet,
+			"/api/queues/"+url.PathEscape(f.vhost)+"/"+url.PathEscape(amqp.SourceName(f.source)), nil)
+		return err == nil && status == http.StatusOK
+	}, 15*time.Second, 200*time.Millisecond, "queue was never declared")
+}
+
 // amqp10SubscribeFixture connects an AMQP 1.0 client and subscribes it to a new
 // queue. The management API publishes messages and drops the connection.
 type amqp10SubscribeFixture struct {
