@@ -110,7 +110,8 @@ func startPublisherManager(t *testing.T, p *PublisherSessionManager) <-chan erro
 func waitDone(t *testing.T, done <-chan error) {
 	t.Helper()
 	select {
-	case <-done:
+	case err := <-done:
+		assert.NoError(t, err)
 	case <-time.After(2 * time.Second):
 		t.Fatal("state machine did not finish")
 	}
@@ -221,7 +222,9 @@ func Test_PublisherSessionManagerStaleStoppingKeepsNewerManager(t *testing.T) {
 	old.waitClosed()
 	assert.Same(t, newer, old.bd.currentPublisherSessionManager())
 
-	newer.stopping()
+	state, err = newer.stopping()
+	require.Nil(t, err)
+	assert.Equal(t, sessionStateStopped, state)
 	assert.Nil(t, old.bd.currentPublisherSessionManager())
 }
 

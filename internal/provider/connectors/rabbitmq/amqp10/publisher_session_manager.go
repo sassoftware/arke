@@ -95,27 +95,29 @@ func (p *PublisherSessionManager) starting() (sessionState, *sessionStateTransit
 	if next, done := p.preflight(register); done {
 		return next, nil
 	}
-	if next, transitionErr := p.ensurePublisher(); next != sessionStateNone {
-		return next, transitionErr
+	if next := p.ensurePublisher(); next != sessionStateNone {
+		return next, nil
 	}
 	p.startCycle()
 	return sessionStateRunning, nil
 }
 
 // ensurePublisher creates the anonymous publisher when there is none. It returns
-// a state other than None when the manager must leave Starting instead.
-func (p *PublisherSessionManager) ensurePublisher() (sessionState, *sessionStateTransitionError) {
+// a state other than None when the manager must leave Starting instead; a
+// recoverable failure is recorded on lastRecoveryError for waitForReconnect to
+// report once recovery attempts are exhausted.
+func (p *PublisherSessionManager) ensurePublisher() sessionState {
 	p.mu.Lock()
 	exists := p.publisher != nil
 	p.mu.Unlock()
 	if exists {
-		return sessionStateNone, nil
+		return sessionStateNone
 	}
 
 	conn := p.bd.connection()
 	if conn == nil {
 		// disconnect() clears the connection, so there is nothing to publish on.
-		return sessionStateStopping, nil
+		return sessionStateStopping
 	}
 	linkName := fmt.Sprintf("%s-publisher", p.bd.ClientIdentifier)
 	opts := &ramqp.PublisherOptions{
@@ -126,7 +128,7 @@ func (p *PublisherSessionManager) ensurePublisher() (sessionState, *sessionState
 	publisher, err := conn.NewPublisher(p.ctx, nil, opts)
 	if err != nil {
 		if p.ctx.Err() != nil || p.bd.ClientDisconnect.Load() {
-			return sessionStateStopping, nil
+			return sessionStateStopping
 		}
 		p.lastRecoveryError = &sessionStateTransitionError{
 			name:             sessionNamePublisher,
@@ -134,12 +136,12 @@ func (p *PublisherSessionManager) ensurePublisher() (sessionState, *sessionState
 			msg:              "an error occurred while creating the publisher",
 			clientIdentifier: p.bd.ClientIdentifier,
 		}
-		return sessionStateRecovering, nil
+		return sessionStateRecovering
 	}
 	p.mu.Lock()
 	p.publisher = publisher
 	p.mu.Unlock()
-	return sessionStateNone, nil
+	return sessionStateNone
 }
 
 // running only waits for the cycle to end; streams do their own sending.

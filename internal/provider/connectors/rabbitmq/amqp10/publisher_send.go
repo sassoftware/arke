@@ -4,15 +4,9 @@
 package amqp10
 
 import (
-	"context"
-	"errors"
-	"fmt"
-
 	goamqp "github.com/Azure/go-amqp"
 	ramqp "github.com/rabbitmq/rabbitmq-amqp-go-client/pkg/rabbitmqamqp"
 	pb "github.com/sassoftware/arke/api"
-	"github.com/sassoftware/arke/i18n"
-	"github.com/sassoftware/arke/internal/util"
 )
 
 const (
@@ -51,6 +45,7 @@ func buildPublishMessage(msg *pb.Message) (*goamqp.Message, *pb.Error) {
 		case msg.GetPublisherName() == "":
 			return nil, &pb.Error{Message: errMsgPublisherName}
 		default:
+			// To do that, you must use stream protocol
 			return nil, &pb.Error{Message: errMsgStreamDedup}
 		}
 	}
@@ -74,86 +69,4 @@ func buildPublishMessage(msg *pb.Message) (*goamqp.Message, *pb.Error) {
 		return nil, &pb.Error{Message: err.Error()}
 	}
 	return amqpMsg, nil
-}
-
-// publishStream serves one provider.Publish call. The server expects exactly one
-// errChan value per message, so every received message ends in one errChan write
-// or in a returned error (which the server forwards itself). Never both.
-func (bd *BrokerDetails) publishStream(ctx context.Context, messageChannel <-chan *pb.Message, errChan chan<- *pb.Error) *pb.Error {
-	bd.UpdateLastPubSubEvent()
-	bd.IncrementStreamCount()
-	defer bd.DecrementStreamCount()
-
-	h, err := bd.acquirePublisher(ctx)
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil
-		}
-		return &pb.Error{Message: err.Error()}
-	}
-	cycleEnded := &pb.Error{Message: errMsgPublisherClosed}
-	callback := bd.publishResultCallback(h)
-
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-h.down:
-			return cycleEnded
-		case msg := <-messageChannel:
-			if msg == nil {
-				return nil
-			}
-			amqpMsg, perr := buildPublishMessage(msg)
-			if perr == nil {
-				// The stream ctx only bounds the in-flight slot and the
-				// confirmation wait; the callback never touches errChan.
-				if err := h.publisher.PublishAsync(ctx, amqpMsg, callback); err != nil {
-					if ctx.Err() != nil {
-						return nil
-					}
-					h.manager.reportFailure(h, err)
-					return &pb.Error{Message: err.Error()}
-				}
-			}
-			select {
-			case errChan <- perr:
-			case <-ctx.Done():
-				return nil
-			case <-h.down:
-				return cycleEnded
-			}
-		}
-	}
-}
-
-// publishResultCallback handles broker outcomes after the stream loop has moved
-// on, so it only logs and counts.
-func (bd *BrokerDetails) publishResultCallback(h *publisherHandle) ramqp.PublishAsyncCallback {
-	return func(result *ramqp.PublishResult, err error) {
-		if err != nil {
-			if !errors.Is(err, context.Canceled) {
-				util.Logger.Warn(i18n.ClientPublishError, err.Error(), bd.ClientIdentifier)
-				h.manager.reportFailure(h, err)
-			}
-			return
-		}
-		switch outcome := result.Outcome.(type) {
-		case *ramqp.StateAccepted:
-			bd.produced.Add(1)
-			util.Logger.Trace(i18n.ClientPublished, bd.ClientIdentifier)
-		case *ramqp.StateRejected:
-			reason := "message rejected by broker"
-			if result.MessageRejectedError != nil {
-				reason = fmt.Sprintf("%s: %v", reason, result.MessageRejectedError)
-			} else if outcome.Error != nil {
-				reason = fmt.Sprintf("%s: %v", reason, outcome.Error)
-			}
-			util.Logger.Warn(i18n.ClientPublishError, reason, bd.ClientIdentifier)
-		case *ramqp.StateReleased:
-			util.Logger.Warn(i18n.ClientPublishError, "message released by broker", bd.ClientIdentifier)
-		default:
-			util.Logger.Warn(i18n.ClientPublishError, fmt.Sprintf("unexpected publish outcome %T", outcome), bd.ClientIdentifier)
-		}
-	}
 }

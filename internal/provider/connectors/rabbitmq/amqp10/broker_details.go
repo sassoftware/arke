@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 
@@ -29,24 +30,6 @@ type BrokerDetails struct {
 	Env        rabbitMQAMQP10EnvironmentShim
 
 	Connection rabbitMQAMQP10ConnectionShim
-
-	// TODO: Issue 199 - do we need to shim the publisher?
-	// 		publisher needs to check connection lifecycle state before doing
-	// 		anything, so probably need a shim.
-	// 		RetryPublisher
-
-	// TODO: Issue 199 - it's not clear that pubChannelCtx/pubChannelCancel will
-	// 		be needed given how connections are managed.
-	// Ctx used by both pubChannels and pubPCChannels
-	// pubChannelCtx context.Context
-
-	// Ctx cancellation function used by both pubChannels and pubPCChannels
-	// pubChannelCancel context.CancelFunc
-
-	// TODO: Issue 199 - consider if blocking pool is the right approach for
-	//		managing publishers.
-	// pubChannels   *util.BlockingPool
-	// pubPCChannels *util.BlockingPool
 
 	// TODO: Issue 216 - Create streamConnectionShim
 	// StreamConnection streamConnectionShim
@@ -325,4 +308,86 @@ func (bd *BrokerDetails) getStreamOrQueueStats(source *pb.Source) *pb.SourceStat
 	stats := bd.mgmtClient.SourceStats(vhost, queue)
 	// TODO: Issue 220/221 - Handle stream-specific stats
 	return stats
+}
+
+// publish serves one provider.Publish call. The server expects exactly one
+// errChan value per message, so every received message ends in one errChan write
+// or in a returned error (which the server forwards itself). Never both.
+func (bd *BrokerDetails) publish(ctx context.Context, messageChannel <-chan *pb.Message, errChan chan<- *pb.Error) *pb.Error {
+	bd.UpdateLastPubSubEvent()
+	bd.IncrementStreamCount()
+	defer bd.DecrementStreamCount()
+
+	h, err := bd.acquirePublisher(ctx)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		return &pb.Error{Message: err.Error()}
+	}
+	cycleEnded := &pb.Error{Message: errMsgPublisherClosed, IsFatal: true}
+	callback := bd.publishResultCallback(h)
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-h.down:
+			return cycleEnded
+		case msg := <-messageChannel:
+			if msg == nil {
+				return nil
+			}
+			amqpMsg, perr := buildPublishMessage(msg)
+			if perr == nil {
+				// The stream ctx only bounds the in-flight slot and the
+				// confirmation wait; the callback never touches errChan.
+				if err := h.publisher.PublishAsync(ctx, amqpMsg, callback); err != nil {
+					if ctx.Err() != nil {
+						return nil
+					}
+					h.manager.reportFailure(h, err)
+					return &pb.Error{Message: err.Error(), IsFatal: true}
+				}
+			}
+			select {
+			case errChan <- perr:
+			case <-ctx.Done():
+				return nil
+			case <-h.down:
+				return cycleEnded
+			}
+		}
+	}
+}
+
+// publishResultCallback handles broker outcomes after the stream loop has moved
+// on, so it only logs and counts.
+func (bd *BrokerDetails) publishResultCallback(h *publisherHandle) rabbitmqamqp.PublishAsyncCallback {
+	return func(result *rabbitmqamqp.PublishResult, err error) {
+		if err != nil {
+			if !errors.Is(err, context.Canceled) {
+				util.Logger.Warn(i18n.ClientPublishError, err.Error(), bd.ClientIdentifier)
+				h.manager.reportFailure(h, err)
+			}
+			return
+		}
+		switch outcome := result.Outcome.(type) {
+		case *rabbitmqamqp.StateAccepted:
+			bd.produced.Add(1)
+			util.Logger.Trace(i18n.ClientPublished, bd.ClientIdentifier)
+		case *rabbitmqamqp.StateRejected:
+			reason := "message rejected by broker"
+			if result.MessageRejectedError != nil {
+				reason = fmt.Sprintf("%s: %v", reason, result.MessageRejectedError)
+			} else if outcome.Error != nil {
+				reason = fmt.Sprintf("%s: %v", reason, outcome.Error)
+			}
+			util.Logger.Warn(i18n.ClientPublishError, reason, bd.ClientIdentifier)
+		case *rabbitmqamqp.StateReleased:
+			util.Logger.Warn(i18n.ClientPublishError, "message released by broker", bd.ClientIdentifier)
+		default:
+			util.Logger.Warn(i18n.ClientPublishError, fmt.Sprintf("unexpected publish outcome %T", outcome), bd.ClientIdentifier)
+		}
+	}
 }

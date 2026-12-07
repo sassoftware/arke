@@ -234,7 +234,7 @@ func (prov *rabbitMQAMQP10Provider) Publish(ctx context.Context, messageChannel 
 	if err != nil {
 		return &pb.Error{Message: err.Error()}
 	}
-	return bd.publishStream(ctx, messageChannel, errChan)
+	return bd.publish(ctx, messageChannel, errChan)
 }
 
 func (prov *rabbitMQAMQP10Provider) PublishOne(context.Context, *pb.Message) *pb.Error {

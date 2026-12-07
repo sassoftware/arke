@@ -35,7 +35,7 @@ type publishRun struct {
 
 func startPublish(ctx context.Context, bd *BrokerDetails) *publishRun {
 	r := &publishRun{msgs: make(chan *pb.Message), errs: make(chan *pb.Error), done: make(chan *pb.Error, 1)}
-	go func() { r.done <- bd.publishStream(ctx, r.msgs, r.errs) }()
+	go func() { r.done <- bd.publish(ctx, r.msgs, r.errs) }()
 	return r
 }
 
@@ -94,10 +94,18 @@ func Test_PublishPerMessageErrorsKeepStreamAlive(t *testing.T) {
 	dedup := pubMsg(pb.Address_STREAM, "s", "a")
 	dedup.PublishId = 1
 
-	assert.Equal(t, errMsgOneSubject, r.send(t, pubMsg(pb.Address_QUEUE, "q")).GetMessage())
-	assert.Equal(t, errMsgOneSubject, r.send(t, pubMsg(pb.Address_QUEUE, "q", "a", "b")).GetMessage())
-	assert.Equal(t, errMsgConfirm, r.send(t, confirm).GetMessage())
-	assert.NotNil(t, r.send(t, dedup))
+	oneSubjectErr := r.send(t, pubMsg(pb.Address_QUEUE, "q"))
+	assert.Equal(t, errMsgOneSubject, oneSubjectErr.GetMessage())
+	assert.False(t, oneSubjectErr.GetIsFatal())
+	oneSubjectErr2 := r.send(t, pubMsg(pb.Address_QUEUE, "q", "a", "b"))
+	assert.Equal(t, errMsgOneSubject, oneSubjectErr2.GetMessage())
+	assert.False(t, oneSubjectErr2.GetIsFatal())
+	confirmErr := r.send(t, confirm)
+	assert.Equal(t, errMsgConfirm, confirmErr.GetMessage())
+	assert.False(t, confirmErr.GetIsFatal())
+	dedupErr := r.send(t, dedup)
+	require.NotNil(t, dedupErr)
+	assert.False(t, dedupErr.GetIsFatal())
 	assert.Empty(t, stub.sentMessages())
 
 	assert.Nil(t, r.send(t, pubMsg(pb.Address_QUEUE, "q", "a")))
@@ -123,6 +131,7 @@ func Test_PublishCycleEndReturnsErrorWithoutErrChanWrite(t *testing.T) {
 		t.Fatal("Publish did not return")
 	}
 	require.NotNil(t, e)
+	assert.True(t, e.GetIsFatal())
 	select {
 	case v := <-r.errs:
 		t.Fatalf("link error written to errChan: %v", v)
@@ -145,7 +154,8 @@ func Test_PublishSendFailureIsReturned(t *testing.T) {
 	r.msgs <- pubMsg(pb.Address_QUEUE, "q", "a")
 	select {
 	case e := <-r.done:
-		assert.NotNil(t, e)
+		require.NotNil(t, e)
+		assert.True(t, e.GetIsFatal())
 	case <-time.After(2 * time.Second):
 		t.Fatal("Publish did not return")
 	}
@@ -183,6 +193,9 @@ func Test_PublishReturnsErrorWhenBrokerUnavailable(t *testing.T) {
 	r := startPublish(context.Background(), bd)
 	e := <-r.done
 	require.NotNil(t, e)
+	// Unlike a dead publisher link, a broker that was never reachable does
+	// not need IsFatal: the caller has not lost an established connection.
+	assert.False(t, e.GetIsFatal())
 }
 
 // newRecreateBD returns a bd whose NewPublisher hands out the given stubs in order.
