@@ -44,7 +44,8 @@ func (prov *rabbitMQAMQP10Provider) streamSubscribe(ctx context.Context, bd *Bro
 		return &pb.Error{Message: err.Error()}
 	}
 
-	handleMessages := streamMessageHandler(ctx, bd, source, streamConn, consumerName, messageChannel)
+	activeDeliveries := newActiveDeliveryTracker(bd.ActiveMessages)
+	handleMessages := streamMessageHandler(ctx, bd, source, streamConn, consumerName, messageChannel, activeDeliveries)
 	consumer, err := streamConn.NewConsumer(source.GetName(), consumerName, source.GetOptions()["Offset"], handleMessages, source.GetSingleActiveConsumer())
 	if err != nil {
 		return &pb.Error{Message: err.Error()}
@@ -55,8 +56,9 @@ func (prov *rabbitMQAMQP10Provider) streamSubscribe(ctx context.Context, bd *Bro
 
 	bd.IncrementStreamCount()
 	defer bd.DecrementStreamCount()
+	defer activeDeliveries.cleanupActiveDeliveries()
+	defer func() { _ = consumer.Close() }()
 	<-ctx.Done()
-	_ = consumer.Close()
 	return nil
 }
 
@@ -91,7 +93,7 @@ func (prov *rabbitMQAMQP10Provider) declareStreamSource(source *pb.Source, bd *B
 	return nil
 }
 
-func streamMessageHandler(ctx context.Context, bd *BrokerDetails, source *pb.Source, streamConn stream.Connection, consumerName string, messageChannel chan<- *pb.Message) func(stream.Delivery) {
+func streamMessageHandler(ctx context.Context, bd *BrokerDetails, source *pb.Source, streamConn stream.Connection, consumerName string, messageChannel chan<- *pb.Message, activeDeliveries *activeDeliveryTracker) func(stream.Delivery) {
 	latch := util.NewBlockingLatch(ctx, uint(source.GetPrefetchCount())) //nolint:gosec
 	return func(delivery stream.Delivery) {
 		messageUUID := util.GenUUID()
@@ -112,8 +114,9 @@ func streamMessageHandler(ctx context.Context, bd *BrokerDetails, source *pb.Sou
 			return
 		}
 
-		active := &stream.ActiveMessage{
+		active := stream.ActiveMessage{
 			Ack: func() {
+				activeDeliveries.delete(messageUUID)
 				latch.Decrement()
 				util.Logger.Tracef("Ack of message(%s) on stream %s%s with offset %d", messageUUID, delivery.StreamName, consumerGroup, delivery.Offset)
 				if err := streamConn.StoreOffset(source.GetName(), consumerName, delivery.Offset); err != nil {
@@ -121,16 +124,20 @@ func streamMessageHandler(ctx context.Context, bd *BrokerDetails, source *pb.Sou
 				}
 			},
 			Nack: func() {
+				activeDeliveries.delete(messageUUID)
 				util.Logger.Tracef("Nack of message(%s) on stream %s%s with offset %d", messageUUID, delivery.StreamName, consumerGroup, delivery.Offset)
 				latch.Decrement()
 			},
 		}
-		bd.ActiveMessages.Add(messageUUID, active)
+		if !activeDeliveries.add(messageUUID, active) {
+			latch.Decrement()
+			return
+		}
 		select {
 		case messageChannel <- message:
 			bd.consumed.Add(1)
 		case <-ctx.Done():
-			bd.ActiveMessages.DeleteIfEqual(messageUUID, active)
+			activeDeliveries.delete(messageUUID)
 			latch.Decrement()
 		}
 	}

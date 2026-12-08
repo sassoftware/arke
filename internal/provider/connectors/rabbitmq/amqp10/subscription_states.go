@@ -290,16 +290,7 @@ func (s *Subscription) resetRecoveryIfRecovering(next subscribeState) {
 }
 
 func (s *Subscription) cleanupActiveDeliveries() {
-	for _, uuid := range s.bd.ActiveMessages.GetList() {
-		value, ok := s.bd.ActiveMessages.Get(uuid)
-		if !ok {
-			continue
-		}
-		delivery, ok := value.(*activeDelivery)
-		if ok && delivery.subscription == s {
-			s.bd.ActiveMessages.DeleteIfEqual(uuid, delivery)
-		}
-	}
+	cleanupActiveDeliveries(s.bd.ActiveMessages, s, nil)
 }
 
 func (s *Subscription) recovering() (subscribeState, *subscribeStateTransitionError) {

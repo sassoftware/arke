@@ -372,7 +372,7 @@ func Test_AMQP10StreamSubscribePassesConsumerSettingsAndDeliversMessages(t *test
 
 	value, ok := bd.ActiveMessages.Get(message.GetUuid())
 	require.True(t, ok)
-	active, ok := value.(*stream.ActiveMessage)
+	active, ok := value.(stream.ActiveMessage)
 	require.True(t, ok)
 	active.Ack()
 	assert.Equal(t, []storedStreamOffset{{streamName: "events", consumerName: "workers", offset: 42}}, streamConn.storedOffsets)
@@ -385,11 +385,22 @@ func Test_AMQP10StreamSubscribePassesConsumerSettingsAndDeliversMessages(t *test
 	secondMessage := <-messages
 	secondValue, ok := bd.ActiveMessages.Get(secondMessage.GetUuid())
 	require.True(t, ok)
-	secondActive, ok := secondValue.(*stream.ActiveMessage)
+	secondActive, ok := secondValue.(stream.ActiveMessage)
 	require.True(t, ok)
 	secondActive.Nack()
 	assert.Len(t, streamConn.storedOffsets, 1, "Nack must not store a committed offset")
 	assert.Equal(t, int64(2), bd.consumed.Load())
+
+	request.handler(stream.Delivery{
+		Message:    stream.Message{Body: []byte("unsettled event")},
+		StreamName: source.GetName(),
+		Offset:     44,
+	})
+	unsettledMessage := <-messages
+	_, ok = bd.ActiveMessages.Get(unsettledMessage.GetUuid())
+	require.True(t, ok, "unsettled stream delivery should remain active before subscription teardown")
+	const otherSubscriptionMessageID = "other-subscription-message"
+	bd.ActiveMessages.Add(otherSubscriptionMessageID, stream.ActiveMessage{})
 
 	cancel()
 	select {
@@ -400,6 +411,10 @@ func Test_AMQP10StreamSubscribePassesConsumerSettingsAndDeliversMessages(t *test
 	}
 	assert.True(t, consumer.closed)
 	assert.Zero(t, bd.ActiveStreams.Load())
+	_, unsettledMessageActive := bd.ActiveMessages.Get(unsettledMessage.GetUuid())
+	assert.False(t, unsettledMessageActive, "subscription teardown should clear its unsettled stream delivery")
+	_, otherSubscriptionMessageActive := bd.ActiveMessages.Get(otherSubscriptionMessageID)
+	assert.True(t, otherSubscriptionMessageActive, "subscription teardown should preserve another subscription's delivery")
 }
 
 func Test_AMQP10StreamMessageHandlerStopsBlockedDeliveryOnCancellation(t *testing.T) {
@@ -414,7 +429,8 @@ func Test_AMQP10StreamMessageHandlerStopsBlockedDeliveryOnCancellation(t *testin
 		},
 	}
 	messageChannel := make(chan *pb.Message)
-	handler := streamMessageHandler(ctx, bd, source, streamConn, source.GetName(), messageChannel)
+	activeDeliveries := newActiveDeliveryTracker(bd.ActiveMessages)
+	handler := streamMessageHandler(ctx, bd, source, streamConn, source.GetName(), messageChannel, activeDeliveries)
 	done := make(chan struct{})
 	go func() {
 		handler(stream.Delivery{
