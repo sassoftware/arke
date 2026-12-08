@@ -16,6 +16,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -256,6 +257,69 @@ func Test_AMQP10ProviderPublish(t *testing.T) {
 	f.expectMessage("after-invalid", 15*time.Second)
 }
 
+func Test_AMQP10ProviderConcurrentPublishers(t *testing.T) {
+	// Ack is not implemented, so total messages must stay under the
+	// subscriber's 256-message credit window.
+	const publishers, perPublisher = 8, 30
+	f := newAMQP10SubscribeFixture(t, 60*time.Second, publishers*perPublisher)
+	f.waitForQueue()
+
+	// Each loop is its own Publish stream on the same provider connection.
+	loops := make([]*publishLoop, publishers)
+	for i := range loops {
+		loops[i] = f.startPublishLoop()
+	}
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var failed []string
+	for id, loop := range loops {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for seq := range perPublisher {
+				payload := fmt.Sprintf("p%d-m%d", id, seq)
+				if !loop.send(f.topicMessage(payload)) {
+					mu.Lock()
+					failed = append(failed, payload)
+					mu.Unlock()
+				}
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	require.Empty(t, failed, "publishes failed")
+
+	// Ack is not implemented, so redeliveries are ignored.
+	lastSeq := make(map[int]int)
+	received := make(map[string]bool)
+	deadline := time.After(30 * time.Second)
+	for len(received) < publishers*perPublisher {
+		select {
+		case msg := <-f.messages:
+			payload := string(msg.GetBody())
+			if received[payload] {
+				continue
+			}
+			var id, seq int
+			_, err := fmt.Sscanf(payload, "p%d-m%d", &id, &seq)
+			require.NoError(t, err, payload)
+			if last, ok := lastSeq[id]; ok {
+				assert.Greater(t, seq, last, "publisher %d messages out of order", id)
+			}
+			lastSeq[id] = seq
+			received[payload] = true
+		case err := <-f.subscribeDone:
+			t.Fatalf("Subscribe returned early with %d messages: %v", len(received), err)
+		case <-deadline:
+			t.Fatalf("received %d of %d messages", len(received), publishers*perPublisher)
+		}
+	}
+}
+
 func Test_AMQP10ProviderPublishRecoversFromBrokerClose(t *testing.T) {
 	f := newAMQP10SubscribeFixture(t, 90*time.Second)
 	f.waitForQueue()
@@ -333,14 +397,29 @@ func (f *amqp10SubscribeFixture) topicMessage(payload string) *pb.Message {
 	}
 }
 
-// waitForQueue waits for Subscribe to declare the exchange and queue.
+// waitForQueue waits for Subscribe to bind the queue to the exchange.
 func (f *amqp10SubscribeFixture) waitForQueue() {
 	f.t.Helper()
+	routingKey := f.source.GetAddress().GetSubjects()[0]
 	require.Eventually(f.t, func() bool {
-		_, status, err := f.managementRequest(http.MethodGet,
-			"/api/queues/"+url.PathEscape(f.vhost)+"/"+url.PathEscape(amqp.SourceName(f.source)), nil)
-		return err == nil && status == http.StatusOK
-	}, 15*time.Second, 200*time.Millisecond, "queue was never declared")
+		data, status, err := f.managementRequest(http.MethodGet,
+			"/api/bindings/"+url.PathEscape(f.vhost)+"/e/"+url.PathEscape(f.exchange)+"/q/"+url.PathEscape(amqp.SourceName(f.source)), nil)
+		if err != nil || status != http.StatusOK {
+			return false
+		}
+		var bindings []struct {
+			RoutingKey string `json:"routing_key"`
+		}
+		if json.Unmarshal(data, &bindings) != nil {
+			return false
+		}
+		for _, b := range bindings {
+			if b.RoutingKey == routingKey {
+				return true
+			}
+		}
+		return false
+	}, 15*time.Second, 200*time.Millisecond, "queue binding was never declared")
 }
 
 // amqp10SubscribeFixture connects an AMQP 1.0 client and subscribes it to a new
@@ -360,8 +439,13 @@ type amqp10SubscribeFixture struct {
 	password      string
 }
 
-func newAMQP10SubscribeFixture(t *testing.T, timeout time.Duration) *amqp10SubscribeFixture {
+// messageBuffer optionally sets the capacity of the subscriber message channel.
+func newAMQP10SubscribeFixture(t *testing.T, timeout time.Duration, messageBuffer ...int) *amqp10SubscribeFixture {
 	t.Helper()
+	buffer := 10
+	if len(messageBuffer) > 0 {
+		buffer = messageBuffer[0]
+	}
 	if os.Getenv("ARKE_BROKER_HOSTNAME") == "" {
 		t.Setenv("ARKE_BROKER_HOSTNAME", "localhost")
 	}
@@ -417,7 +501,7 @@ func newAMQP10SubscribeFixture(t *testing.T, timeout time.Duration) *amqp10Subsc
 		exchange:      exchange,
 		vhost:         vhost,
 		source:        source,
-		messages:      make(chan *pb.Message, 10),
+		messages:      make(chan *pb.Message, buffer),
 		subscribeDone: make(chan *pb.Error, 1),
 		endpoint:      endpoint,
 		username:      username,
