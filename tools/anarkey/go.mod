@@ -3,8 +3,8 @@ module github.com/sassoftware/arke/tools/anarkey
 go 1.26.0
 
 require (
-	github.com/charmbracelet/bubbletea v1.3.10
-	github.com/charmbracelet/lipgloss v1.1.0
+	github.com/charmbracelet/bubbletea v1.3.11
+	github.com/charmbracelet/lipgloss v1.1.1
 	github.com/google/uuid v1.6.0
 	github.com/sassoftware/arke/api v1.14.0
 	google.golang.org/grpc v1.85.0
