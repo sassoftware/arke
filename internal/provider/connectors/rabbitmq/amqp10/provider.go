@@ -178,11 +178,11 @@ func (prov *rabbitMQAMQP10Provider) Connect(ctx context.Context, cf *pb.Connecti
 			ConnectionConfig: cf,
 			LastPubSubEvent:  time.Now(),
 		},
-		tlsConfig:     tlsConfig,
-		tlsSkipVerify: tlsSkipVerify,
-		shutdownChan:  make(chan struct{}),
-		stateChannel:  connCh,
-		subscriptions: util.NewConcurrentMap(),
+		tlsConfig:               tlsConfig,
+		tlsSkipVerify:           tlsSkipVerify,
+		shutdownChan:            make(chan struct{}),
+		stateChannel:            connCh,
+		consumerSessionManagers: util.NewConcurrentMap(),
 	}
 	bd.setConnectionState(initialState)
 	go bd.watchConnection()

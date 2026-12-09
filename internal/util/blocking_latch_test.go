@@ -38,6 +38,17 @@ func Test_BlockingLatch(t *testing.T) {
 	assert.Equal(t, uint(0), latch.Count())
 }
 
+func Test_BlockingLatch_ZeroMaximumDefaultsToOne(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	latch := NewBlockingLatch(ctx, 0)
+
+	assert.Equal(t, uint(1), latch.GetMax())
+	require.NoError(t, latch.Increment())
+	assert.Equal(t, uint(1), latch.Count())
+}
+
 func Test_BlockingLatch_WaitForEmpty_Cancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	latch := NewBlockingLatch(ctx, 2)
