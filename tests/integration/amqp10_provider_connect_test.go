@@ -14,7 +14,9 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"runtime"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -342,6 +344,130 @@ func Test_AMQP10ProviderPublishRecoversFromBrokerClose(t *testing.T) {
 		return false
 	}, 10*time.Second, 200*time.Millisecond, "client did not reconnect")
 	f.expectMessage("after-drop", 30*time.Second, "before-drop")
+}
+
+// publishStats summarizes one measured phase of the publish performance test.
+type publishStats struct {
+	label     string
+	ops       int
+	elapsed   time.Duration
+	latencies []time.Duration
+	mallocs   uint64
+	bytes     uint64
+}
+
+func (s publishStats) String() string {
+	sort.Slice(s.latencies, func(i, j int) bool { return s.latencies[i] < s.latencies[j] })
+	pct := func(p float64) time.Duration { return s.latencies[int(float64(len(s.latencies)-1)*p)] }
+	return fmt.Sprintf("%-28s %7d ops %9.0f ops/s  p50 %-10v p99 %-10v %7.0f B/op %6.1f allocs/op",
+		s.label, s.ops, float64(s.ops)/s.elapsed.Seconds(), pct(0.5), pct(0.99),
+		float64(s.bytes)/float64(s.ops), float64(s.mallocs)/float64(s.ops))
+}
+
+// measure runs op from workers goroutines, perWorker times each, and records
+// latency and allocation per call. Allocation counts are process-wide, so they
+// include the broker client and the test itself; compare phases, not absolutes.
+func measure(t *testing.T, label string, workers, perWorker int, op func() error) publishStats {
+	t.Helper()
+	latencies := make([][]time.Duration, workers)
+	errs := make(chan error, workers)
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	start := time.Now()
+	var wg sync.WaitGroup
+	for w := range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			latencies[w] = make([]time.Duration, 0, perWorker)
+			for range perWorker {
+				began := time.Now()
+				if err := op(); err != nil {
+					errs <- err
+					return
+				}
+				latencies[w] = append(latencies[w], time.Since(began))
+			}
+		}()
+	}
+	wg.Wait()
+	elapsed := time.Since(start)
+	runtime.ReadMemStats(&after)
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err, label)
+	}
+	stats := publishStats{label: label, elapsed: elapsed, mallocs: after.Mallocs - before.Mallocs, bytes: after.TotalAlloc - before.TotalAlloc}
+	for _, l := range latencies {
+		stats.latencies = append(stats.latencies, l...)
+	}
+	stats.ops = len(stats.latencies)
+	return stats
+}
+
+// Test_AMQP10ProviderPublishPerformance compares the cost of starting a Publish
+// stream, which acquires a publisher handle, with the cost of sending a message
+// on an existing stream. Streams are normally long-lived, so handle acquisition
+// matters only if stream starts are not much slower than the per-message path.
+// It is opt-in because it sends tens of thousands of messages.
+func Test_AMQP10ProviderPublishPerformance(t *testing.T) {
+	if os.Getenv("ARKE_PERF_TESTS") == "" {
+		t.Skip("set ARKE_PERF_TESTS=true to run publish performance measurements")
+	}
+	f := newAMQP10SubscribeFixture(t, 5*time.Minute)
+	f.waitForQueueBinding()
+	const opTimeout = 15 * time.Second
+	const messageCount = 20000
+	// Messages on one long-lived stream: the steady-state per-message cost.
+	var results []publishStats
+	pub := f.startPublishLoop()
+	results = append(results, measure(t, "message on open stream", 1, messageCount, func() error {
+		if !pub.send(f.topicMessage("perf")) {
+			return fmt.Errorf("publish on open stream failed")
+		}
+		return nil
+	}))
+
+	// One message per stream: every call pays for handle acquisition and for
+	// the stream setup and teardown around it.
+	streamOp := func() error {
+		messages := make(chan *pb.Message)
+		errChan := make(chan *pb.Error, 1)
+		done := make(chan *pb.Error, 1)
+		go func() { done <- f.prov.Publish(f.ctx, messages, errChan) }()
+		timeout := time.After(opTimeout)
+		select {
+		case messages <- f.topicMessage("perf"):
+		case <-timeout:
+			return fmt.Errorf("stream did not accept the message")
+		}
+		select {
+		case perr := <-errChan:
+			if perr != nil {
+				return fmt.Errorf("message error: %s", perr.GetMessage())
+			}
+		case <-timeout:
+			return fmt.Errorf("stream did not answer the message")
+		}
+		close(messages)
+		select {
+		case perr := <-done:
+			if perr != nil {
+				return fmt.Errorf("stream error: %s", perr.GetMessage())
+			}
+		case <-timeout:
+			return fmt.Errorf("stream did not end")
+		}
+		return nil
+	}
+	for _, workers := range []int{1, 8, 32, 128} {
+		results = append(results, measure(t, fmt.Sprintf("one-message stream x%d", workers), workers, 100, streamOp))
+	}
+
+	for _, r := range results {
+		t.Log(r.String())
+	}
 }
 
 // publishLoop mimics the server: it calls Publish again after an error return,
