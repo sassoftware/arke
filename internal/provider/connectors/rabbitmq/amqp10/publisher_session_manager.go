@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	goamqp "github.com/Azure/go-amqp"
@@ -51,6 +52,7 @@ type publisherHandle struct {
 	generation uint64
 	down       <-chan struct{}
 	manager    *PublisherSessionManager
+	stats      publishStats
 }
 
 // PublisherSessionManager owns the broker's single anonymous publisher on top of
@@ -75,6 +77,8 @@ type PublisherSessionManager struct {
 	recreate          bool
 	failureGeneration uint64
 	failureWake       chan struct{}
+
+	publisherN atomic.Uint64
 
 	// closeWG tracks background publisher closes so disconnect and tests can wait.
 	closeWG sync.WaitGroup
@@ -129,7 +133,8 @@ func (p *PublisherSessionManager) ensurePublisher() sessionState {
 		// disconnect() clears the connection, so there is nothing to publish on.
 		return sessionStateStopping
 	}
-	linkName := fmt.Sprintf("%s-publisher", p.bd.ClientIdentifier)
+
+	linkName := fmt.Sprintf("%s-publisher-%d", p.bd.ClientIdentifier, p.publisherN.Add(1))
 	opts := &ramqp.PublisherOptions{
 		Id:             linkName,
 		SenderLinkName: linkName,
@@ -332,6 +337,7 @@ func (p *PublisherSessionManager) waitHandle(ctx context.Context) (*publisherHan
 				generation: p.generation,
 				down:       p.down,
 				manager:    p,
+				stats:      p.bd,
 			}
 			p.mu.Unlock()
 			return h, nil

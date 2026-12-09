@@ -430,7 +430,18 @@ type publishRun struct {
 
 func startPublish(ctx context.Context, bd *BrokerDetails) *publishRun {
 	r := &publishRun{msgs: make(chan *pb.Message), errs: make(chan *pb.Error), done: make(chan *pb.Error, 1)}
-	go func() { r.done <- bd.publish(ctx, r.msgs, r.errs) }()
+	go func() {
+		h, err := bd.acquirePublisher(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				r.done <- nil
+				return
+			}
+			r.done <- &pb.Error{Message: err.Error()}
+			return
+		}
+		r.done <- h.publish(ctx, r.msgs, r.errs)
+	}()
 	return r
 }
 

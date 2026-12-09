@@ -234,7 +234,18 @@ func (prov *rabbitMQAMQP10Provider) Publish(ctx context.Context, messageChannel 
 	if err != nil {
 		return &pb.Error{Message: err.Error()}
 	}
-	return bd.publish(ctx, messageChannel, errChan)
+	bd.UpdateLastPubSubEvent()
+	bd.IncrementStreamCount()
+	defer bd.DecrementStreamCount()
+
+	h, err := bd.acquirePublisher(ctx)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		return &pb.Error{Message: err.Error()}
+	}
+	return h.publish(ctx, messageChannel, errChan)
 }
 
 func (prov *rabbitMQAMQP10Provider) PublishOne(context.Context, *pb.Message) *pb.Error {

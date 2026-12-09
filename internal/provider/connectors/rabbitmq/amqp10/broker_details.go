@@ -310,23 +310,28 @@ func (bd *BrokerDetails) getStreamOrQueueStats(source *pb.Source) *pb.SourceStat
 	return stats
 }
 
+// publishStats is all a publisherHandle needs from the broker connection.
+type publishStats interface {
+	ClientID() string
+	RecordPublished()
+}
+
+// ClientID returns the identifier of the client that owns this connection.
+func (bd *BrokerDetails) ClientID() string {
+	return bd.ClientIdentifier
+}
+
+// RecordPublished counts a message the broker accepted.
+func (bd *BrokerDetails) RecordPublished() {
+	bd.produced.Add(1)
+}
+
 // publish serves one provider.Publish call. The server expects exactly one
 // errChan value per message, so every received message ends in one errChan write
 // or in a returned error (which the server forwards itself). Never both.
-func (bd *BrokerDetails) publish(ctx context.Context, messageChannel <-chan *pb.Message, errChan chan<- *pb.Error) *pb.Error {
-	bd.UpdateLastPubSubEvent()
-	bd.IncrementStreamCount()
-	defer bd.DecrementStreamCount()
-
-	h, err := bd.acquirePublisher(ctx)
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil
-		}
-		return &pb.Error{Message: err.Error()}
-	}
+func (h *publisherHandle) publish(ctx context.Context, messageChannel <-chan *pb.Message, errChan chan<- *pb.Error) *pb.Error {
 	cycleEnded := &pb.Error{Message: errMsgPublisherClosed, IsFatal: true}
-	callback := bd.publishResultCallback(h)
+	callback := h.resultCallback()
 
 	for {
 		select {
@@ -361,21 +366,22 @@ func (bd *BrokerDetails) publish(ctx context.Context, messageChannel <-chan *pb.
 	}
 }
 
-// publishResultCallback handles broker outcomes after the stream loop has moved
+// resultCallback handles broker outcomes after the stream loop has moved
 // on, so it only logs and counts.
-func (bd *BrokerDetails) publishResultCallback(h *publisherHandle) rabbitmqamqp.PublishAsyncCallback {
+func (h *publisherHandle) resultCallback() rabbitmqamqp.PublishAsyncCallback {
+	clientID := h.stats.ClientID()
 	return func(result *rabbitmqamqp.PublishResult, err error) {
 		if err != nil {
 			if !errors.Is(err, context.Canceled) {
-				util.Logger.Warn(i18n.ClientPublishError, err.Error(), bd.ClientIdentifier)
+				util.Logger.Warn(i18n.ClientPublishError, err.Error(), clientID)
 				h.manager.reportFailure(h, err)
 			}
 			return
 		}
 		switch outcome := result.Outcome.(type) {
 		case *rabbitmqamqp.StateAccepted:
-			bd.produced.Add(1)
-			util.Logger.Trace(i18n.ClientPublished, bd.ClientIdentifier)
+			h.stats.RecordPublished()
+			util.Logger.Trace(i18n.ClientPublished, clientID)
 		case *rabbitmqamqp.StateRejected:
 			reason := "message rejected by broker"
 			if result.MessageRejectedError != nil {
@@ -383,11 +389,11 @@ func (bd *BrokerDetails) publishResultCallback(h *publisherHandle) rabbitmqamqp.
 			} else if outcome.Error != nil {
 				reason = fmt.Sprintf("%s: %v", reason, outcome.Error)
 			}
-			util.Logger.Warn(i18n.ClientPublishError, reason, bd.ClientIdentifier)
+			util.Logger.Warn(i18n.ClientPublishError, reason, clientID)
 		case *rabbitmqamqp.StateReleased:
-			util.Logger.Warn(i18n.ClientPublishError, "message released by broker", bd.ClientIdentifier)
+			util.Logger.Warn(i18n.ClientPublishError, "message released by broker", clientID)
 		default:
-			util.Logger.Warn(i18n.ClientPublishError, fmt.Sprintf("unexpected publish outcome %T", outcome), bd.ClientIdentifier)
+			util.Logger.Warn(i18n.ClientPublishError, fmt.Sprintf("unexpected publish outcome %T", outcome), clientID)
 		}
 	}
 }
