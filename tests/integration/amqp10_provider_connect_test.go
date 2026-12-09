@@ -236,7 +236,7 @@ func Test_AMQP10ProviderSubscribeRecoversFromBrokerClose(t *testing.T) {
 
 func Test_AMQP10ProviderPublish(t *testing.T) {
 	f := newAMQP10SubscribeFixture(t, 30*time.Second)
-	f.waitForQueue()
+	f.waitForQueueBinding()
 	pub := f.startPublishLoop()
 
 	require.True(t, pub.send(f.topicMessage("via-exchange")), "publish to the exchange failed")
@@ -262,7 +262,7 @@ func Test_AMQP10ProviderConcurrentPublishers(t *testing.T) {
 	// subscriber's 256-message credit window.
 	const publishers, perPublisher = 8, 30
 	f := newAMQP10SubscribeFixture(t, 60*time.Second, publishers*perPublisher)
-	f.waitForQueue()
+	f.waitForQueueBinding()
 
 	// Each loop is its own Publish stream on the same provider connection.
 	loops := make([]*publishLoop, publishers)
@@ -322,7 +322,7 @@ func Test_AMQP10ProviderConcurrentPublishers(t *testing.T) {
 
 func Test_AMQP10ProviderPublishRecoversFromBrokerClose(t *testing.T) {
 	f := newAMQP10SubscribeFixture(t, 90*time.Second)
-	f.waitForQueue()
+	f.waitForQueueBinding()
 	pub := f.startPublishLoop()
 	require.True(t, pub.send(f.topicMessage("before-drop")))
 	f.expectMessage("before-drop", 15*time.Second)
@@ -397,8 +397,8 @@ func (f *amqp10SubscribeFixture) topicMessage(payload string) *pb.Message {
 	}
 }
 
-// waitForQueue waits for Subscribe to bind the queue to the exchange.
-func (f *amqp10SubscribeFixture) waitForQueue() {
+// waitForQueueBinding waits for Subscribe to bind the queue to the exchange.
+func (f *amqp10SubscribeFixture) waitForQueueBinding() {
 	f.t.Helper()
 	routingKey := f.source.GetAddress().GetSubjects()[0]
 	require.Eventually(f.t, func() bool {

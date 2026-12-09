@@ -241,6 +241,9 @@ func (p *PublisherSessionManager) reportFailure(h *publisherHandle, err error) {
 	}
 	p.recreate = true
 	p.failureGeneration = h.generation
+	// End the cycle now so waitHandle cannot issue the dead cycle's handle
+	// before running() gets to endCycle.
+	p.endCycleLocked()
 	p.mu.Unlock()
 	util.Logger.Warn(i18n.PublisherSendFailure, p.bd.ClientIdentifier, fmt.Sprintf("%T", err), err.Error())
 	select {
@@ -275,6 +278,11 @@ func (p *PublisherSessionManager) startCycle() {
 func (p *PublisherSessionManager) endCycle() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.endCycleLocked()
+}
+
+// endCycleLocked is endCycle for callers holding p.mu.
+func (p *PublisherSessionManager) endCycleLocked() {
 	if !p.active {
 		return
 	}

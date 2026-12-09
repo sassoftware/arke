@@ -392,8 +392,8 @@ func Test_BrokerDetails_notifySessionManagers(t *testing.T) {
 
 type fakePublishStats struct{ published int }
 
-func (f *fakePublishStats) ClientID() string { return "fake-client" }
-func (f *fakePublishStats) RecordPublished() { f.published++ }
+func (f *fakePublishStats) clientID() string { return "fake-client" }
+func (f *fakePublishStats) recordPublished() { f.published++ }
 
 func Test_publisherHandle_resultCallbackCountsOnlyAccepted(t *testing.T) {
 	stats := &fakePublishStats{}

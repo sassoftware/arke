@@ -312,17 +312,17 @@ func (bd *BrokerDetails) getStreamOrQueueStats(source *pb.Source) *pb.SourceStat
 
 // publishStats is all a publisherHandle needs from the broker connection.
 type publishStats interface {
-	ClientID() string
-	RecordPublished()
+	clientID() string
+	recordPublished()
 }
 
-// ClientID returns the identifier of the client that owns this connection.
-func (bd *BrokerDetails) ClientID() string {
+// clientID returns the identifier of the client that owns this connection.
+func (bd *BrokerDetails) clientID() string {
 	return bd.ClientIdentifier
 }
 
-// RecordPublished counts a message the broker accepted.
-func (bd *BrokerDetails) RecordPublished() {
+// recordPublished counts a message the broker accepted.
+func (bd *BrokerDetails) recordPublished() {
 	bd.produced.Add(1)
 }
 
@@ -369,7 +369,7 @@ func (h *publisherHandle) publish(ctx context.Context, messageChannel <-chan *pb
 // resultCallback handles broker outcomes after the stream loop has moved
 // on, so it only logs and counts.
 func (h *publisherHandle) resultCallback() rabbitmqamqp.PublishAsyncCallback {
-	clientID := h.stats.ClientID()
+	clientID := h.stats.clientID()
 	return func(result *rabbitmqamqp.PublishResult, err error) {
 		if err != nil {
 			if !errors.Is(err, context.Canceled) {
@@ -380,7 +380,7 @@ func (h *publisherHandle) resultCallback() rabbitmqamqp.PublishAsyncCallback {
 		}
 		switch outcome := result.Outcome.(type) {
 		case *rabbitmqamqp.StateAccepted:
-			h.stats.RecordPublished()
+			h.stats.recordPublished()
 			util.Logger.Trace(i18n.ClientPublished, clientID)
 		case *rabbitmqamqp.StateRejected:
 			reason := "message rejected by broker"
