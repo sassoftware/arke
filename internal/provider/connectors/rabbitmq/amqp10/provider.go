@@ -23,6 +23,7 @@ import (
 	"github.com/sassoftware/arke/i18n"
 	"github.com/sassoftware/arke/internal/provider"
 	"github.com/sassoftware/arke/internal/provider/connectors/amqp"
+	"github.com/sassoftware/arke/internal/provider/connectors/rabbitmq/stream"
 	"github.com/sassoftware/arke/internal/util"
 )
 
@@ -40,7 +41,6 @@ var supportedSourceOptions = map[string]bool{
 	"Offset":            true,
 	"ConsumerGroup":     true,
 }
-var supportedStreamSourceOptions = map[string]bool{"Offset": true, "MessageTTL": true, "ConsumerGroup": true}
 
 func init() {
 	provider.Register(providerName, NewRabbitMQAMQP10Provider)
@@ -179,11 +179,11 @@ func (prov *rabbitMQAMQP10Provider) Connect(ctx context.Context, cf *pb.Connecti
 			ConnectionConfig: cf,
 			LastPubSubEvent:  time.Now(),
 		},
-		tlsConfig:     tlsConfig,
-		tlsSkipVerify: tlsSkipVerify,
-		shutdownChan:  make(chan struct{}),
-		stateChannel:  connCh,
-		subscriptions: util.NewConcurrentMap(),
+		tlsConfig:               tlsConfig,
+		tlsSkipVerify:           tlsSkipVerify,
+		shutdownChan:            make(chan struct{}),
+		stateChannel:            connCh,
+		consumerSessionManagers: util.NewConcurrentMap(),
 	}
 	bd.setConnectionState(initialState)
 	go bd.watchConnection()
@@ -243,6 +243,7 @@ func (prov *rabbitMQAMQP10Provider) Subscribe(ctx context.Context, source *pb.So
 	if err != nil {
 		return &pb.Error{Message: err.Error()}
 	}
+	bd.UpdateLastPubSubEvent()
 	if source.GetType() == pb.Source_STREAM {
 		return prov.streamSubscribe(ctx, bd, source, mc)
 	}
@@ -276,18 +277,30 @@ func (prov *rabbitMQAMQP10Provider) Ack(ctx context.Context, msgid string) *pb.E
 	if !ok {
 		return &pb.Error{Message: fmt.Sprintf("No message with uuid %s", msgid)}
 	}
-	delivery, ok := value.(*activeDelivery)
-	if !ok || delivery == nil || delivery.delivery == nil {
+	switch delivery := value.(type) {
+	case *activeDelivery:
+		if delivery == nil || delivery.delivery == nil {
+			return &pb.Error{Message: fmt.Sprintf("Invalid active delivery for message uuid %s", msgid)}
+		}
+		if err := delivery.delivery.Accept(ctx); err != nil {
+			util.Logger.Warn(i18n.ClientAckError, err.Error(), bd.ClientIdentifier)
+			bd.ActiveMessages.DeleteIfEqual(msgid, delivery)
+			return &pb.Error{Message: err.Error()}
+		}
+		bd.ActiveMessages.DeleteIfEqual(msgid, delivery)
+	case stream.ActiveMessage:
+		if delivery.Ack == nil {
+			return &pb.Error{Message: fmt.Sprintf("Invalid active delivery for message uuid %s", msgid)}
+		}
+		delivery.Ack()
+	case *stream.ActiveMessage:
+		if delivery == nil || delivery.Ack == nil {
+			return &pb.Error{Message: fmt.Sprintf("Invalid active delivery for message uuid %s", msgid)}
+		}
+		delivery.Ack()
+	default:
 		return &pb.Error{Message: fmt.Sprintf("Invalid active delivery for message uuid %s", msgid)}
 	}
-
-	if err := delivery.delivery.Accept(ctx); err != nil {
-		util.Logger.Warn(i18n.ClientAckError, err.Error(), bd.ClientIdentifier)
-		bd.ActiveMessages.DeleteIfEqual(msgid, delivery)
-		return &pb.Error{Message: err.Error()}
-	}
-
-	bd.ActiveMessages.DeleteIfEqual(msgid, delivery)
 	return nil
 }
 

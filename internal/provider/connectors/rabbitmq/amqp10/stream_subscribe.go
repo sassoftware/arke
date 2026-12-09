@@ -8,27 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"strconv"
 
 	pb "github.com/sassoftware/arke/api"
 	"github.com/sassoftware/arke/i18n"
 	"github.com/sassoftware/arke/internal/provider/connectors/rabbitmq/stream"
 	"github.com/sassoftware/arke/internal/util"
 )
-
-const (
-	streamPort                   = 5552
-	streamOffsetHeaderName       = "x-current-offset"
-	rabbitReceivedTimeHeaderName = "x-opt-rabbitmq-received-time"
-	timeStampInMSHeaderName      = "timestamp_in_ms"
-)
-
-// activeStreamMessage stores the settlement operations for a stream delivery.
-// The provider Ack and Nack methods must dispatch to these callbacks.
-type activeStreamMessage struct {
-	Ack  func()
-	Nack func()
-}
 
 func (prov *rabbitMQAMQP10Provider) streamSubscribe(ctx context.Context, bd *BrokerDetails, source *pb.Source, messageChannel chan<- *pb.Message) *pb.Error {
 	if err := validateStreamSource(source, bd.ClientIdentifier); err != nil {
@@ -43,9 +28,9 @@ func (prov *rabbitMQAMQP10Provider) streamSubscribe(ctx context.Context, bd *Bro
 		return &pb.Error{Message: "connection to broker is closed"}
 	}
 
-	ttl, parseErr := parseStreamTTL(source)
+	ttl, parseErr := stream.ParseMessageTTL(source.GetOptions())
 	if parseErr != nil {
-		return parseErr
+		return &pb.Error{Message: parseErr.Error()}
 	}
 	if err := prov.declareStreamSource(source, bd, streamConn, ttl); err != nil {
 		return err
@@ -54,12 +39,13 @@ func (prov *rabbitMQAMQP10Provider) streamSubscribe(ctx context.Context, bd *Bro
 		return nil
 	}
 
-	consumerName, err := streamConsumerName(source)
+	consumerName, err := stream.ResolveConsumerName(source.GetName(), source.GetSingleActiveConsumer(), source.GetOptions())
 	if err != nil {
 		return &pb.Error{Message: err.Error()}
 	}
 
-	handleMessages := streamMessageHandler(ctx, bd, source, streamConn, consumerName, messageChannel)
+	activeDeliveries := newActiveDeliveryTracker(bd.ActiveMessages)
+	handleMessages := streamMessageHandler(ctx, bd, source, streamConn, consumerName, messageChannel, activeDeliveries)
 	consumer, err := streamConn.NewConsumer(source.GetName(), consumerName, source.GetOptions()["Offset"], handleMessages, source.GetSingleActiveConsumer())
 	if err != nil {
 		return &pb.Error{Message: err.Error()}
@@ -70,38 +56,21 @@ func (prov *rabbitMQAMQP10Provider) streamSubscribe(ctx context.Context, bd *Bro
 
 	bd.IncrementStreamCount()
 	defer bd.DecrementStreamCount()
+	defer activeDeliveries.cleanupActiveDeliveries()
+	defer func() { _ = consumer.Close() }()
 	<-ctx.Done()
-	_ = consumer.Close()
 	return nil
 }
 
 func validateStreamSource(source *pb.Source, clientIdentifier string) *pb.Error {
-	unsupported := make([]string, 0)
-	for option := range source.GetOptions() {
-		if _, ok := supportedStreamSourceOptions[option]; !ok {
-			util.Logger.Info(i18n.ClientUnsupportedSourceOption, option, clientIdentifier)
-			unsupported = append(unsupported, option)
-		}
+	unsupported, err := stream.ValidateSubscriptionSource(source.GetOptions(), source.GetAutoDelete(), source.GetExclusive())
+	for _, option := range unsupported {
+		util.Logger.Info(i18n.ClientUnsupportedSourceOption, option, clientIdentifier)
 	}
-	if len(unsupported) > 0 {
-		return &pb.Error{Message: fmt.Sprintf("streams do not support the following source options: %s", unsupported)}
-	}
-	if source.GetAutoDelete() || source.GetExclusive() {
-		return &pb.Error{Message: "streams do not support AutoDelete or Exclusive"}
+	if err != nil {
+		return &pb.Error{Message: err.Error()}
 	}
 	return nil
-}
-
-func parseStreamTTL(source *pb.Source) (int64, *pb.Error) {
-	value, ok := source.GetOptions()["MessageTTL"]
-	if !ok {
-		return 0, nil
-	}
-	ttl, err := strconv.ParseInt(value, 10, 64)
-	if err != nil {
-		return 0, &pb.Error{Message: "value for MessageTTL option must be a quoted integer"}
-	}
-	return ttl, nil
 }
 
 func (prov *rabbitMQAMQP10Provider) declareStreamSource(source *pb.Source, bd *BrokerDetails, streamConn stream.Connection, ttl int64) *pb.Error {
@@ -124,29 +93,11 @@ func (prov *rabbitMQAMQP10Provider) declareStreamSource(source *pb.Source, bd *B
 	return nil
 }
 
-func streamConsumerName(source *pb.Source) (string, error) {
-	consumerName := source.GetName()
-	if source.GetSingleActiveConsumer() {
-		consumerName = source.GetOptions()["ConsumerGroup"]
-		if consumerName == "" {
-			return "", errors.New("single active consumer requested but no ConsumerGroup option set")
-		}
-	}
-	return consumerName, nil
-}
-
-func streamMessageHandler(ctx context.Context, bd *BrokerDetails, source *pb.Source, streamConn stream.Connection, consumerName string, messageChannel chan<- *pb.Message) func(stream.Delivery) {
+func streamMessageHandler(ctx context.Context, bd *BrokerDetails, source *pb.Source, streamConn stream.Connection, consumerName string, messageChannel chan<- *pb.Message, activeDeliveries *activeDeliveryTracker) func(stream.Delivery) {
 	latch := util.NewBlockingLatch(ctx, uint(source.GetPrefetchCount())) //nolint:gosec
 	return func(delivery stream.Delivery) {
 		messageUUID := util.GenUUID()
-		headers := delivery.Message.Headers
-		if headers == nil {
-			headers = make(map[string]string)
-		}
-		headers[streamOffsetHeaderName] = strconv.FormatInt(delivery.Offset, 10)
-		if receivedAt, ok := headers[rabbitReceivedTimeHeaderName]; ok {
-			headers[timeStampInMSHeaderName] = receivedAt
-		}
+		headers := stream.AddDeliveryHeaders(delivery.Message.Headers, delivery.Offset)
 
 		message := &pb.Message{
 			Uuid:    messageUUID,
@@ -163,8 +114,9 @@ func streamMessageHandler(ctx context.Context, bd *BrokerDetails, source *pb.Sou
 			return
 		}
 
-		active := activeStreamMessage{
+		active := stream.ActiveMessage{
 			Ack: func() {
+				activeDeliveries.delete(messageUUID)
 				latch.Decrement()
 				util.Logger.Tracef("Ack of message(%s) on stream %s%s with offset %d", messageUUID, delivery.StreamName, consumerGroup, delivery.Offset)
 				if err := streamConn.StoreOffset(source.GetName(), consumerName, delivery.Offset); err != nil {
@@ -172,13 +124,22 @@ func streamMessageHandler(ctx context.Context, bd *BrokerDetails, source *pb.Sou
 				}
 			},
 			Nack: func() {
+				activeDeliveries.delete(messageUUID)
 				util.Logger.Tracef("Nack of message(%s) on stream %s%s with offset %d", messageUUID, delivery.StreamName, consumerGroup, delivery.Offset)
 				latch.Decrement()
 			},
 		}
-		bd.ActiveMessages.Add(messageUUID, active)
-		messageChannel <- message
-		bd.consumed.Add(1)
+		if !activeDeliveries.add(messageUUID, active) {
+			latch.Decrement()
+			return
+		}
+		select {
+		case messageChannel <- message:
+			bd.consumed.Add(1)
+		case <-ctx.Done():
+			activeDeliveries.delete(messageUUID)
+			latch.Decrement()
+		}
 	}
 }
 
@@ -215,5 +176,5 @@ func streamConnectionString(bd *BrokerDetails) string {
 	return fmt.Sprintf("%s://%s:%s@%s:%d/%s", scheme,
 		url.QueryEscape(config.GetCredentials().GetUsername()),
 		url.QueryEscape(config.GetCredentials().GetPassword()),
-		config.GetHost(), streamPort, url.QueryEscape(tenant))
+		config.GetHost(), stream.Port, url.QueryEscape(tenant))
 }

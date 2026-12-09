@@ -93,27 +93,27 @@ func (p waitForConnectProviderStub) WaitForConnect(ctx context.Context) bool {
 	return p.wait(ctx)
 }
 
-func newTestSubscription(t *testing.T, ctx context.Context, source *pb.Source, consumer rabbitMQAMQP10ConsumerShim, messageCh chan<- *pb.Message) *Subscription {
+func newTestSubscription(t *testing.T, ctx context.Context, source *pb.Source, consumer rabbitMQAMQP10ConsumerShim, messageCh chan<- *pb.Message) *ConsumerSessionManager {
 	t.Helper()
 	connection := &rabbitMQAMQP10ConnectionMock{}
 	connection.On("NewConsumer", ctx, mock.Anything, mock.Anything).Return(consumer, nil).Once()
 	bd := &BrokerDetails{
-		ctx:              ctx,
-		ClientIdentifier: testSubscriptionClient,
-		Connection:       connection,
-		ActiveMessages:   util.NewConcurrentMap(),
-		subscriptions:    util.NewConcurrentMap(),
+		ctx:                     ctx,
+		ClientIdentifier:        testSubscriptionClient,
+		Connection:              connection,
+		ActiveMessages:          util.NewConcurrentMap(),
+		consumerSessionManagers: util.NewConcurrentMap(),
 	}
 	bd.setConnectionState(provider.CONNECTED)
 	t.Cleanup(func() { connection.AssertExpectations(t) })
-	return &Subscription{ctx: ctx, source: source, bd: bd, messageCh: messageCh}
+	return &ConsumerSessionManager{ctx: ctx, source: source, bd: bd, messageCh: messageCh}
 }
 
 // runStarted runs starting and running, then releases the session as the
 // Recovering or Stopping state would on entry.
-func runStarted(s *Subscription) (subscribeState, *subscribeStateTransitionError) {
+func runStarted(s *ConsumerSessionManager) (sessionState, *sessionStateTransitionError) {
 	state, err := s.starting()
-	if state != subscribeStateRunning {
+	if state != sessionStateRunning {
 		return state, err
 	}
 	state, err = s.running()
@@ -133,7 +133,7 @@ func Test_SubscriptionReleaseSessionIsIdempotent(t *testing.T) {
 
 	state, err := subscription.starting()
 	require.Nil(t, err)
-	require.Equal(t, subscribeStateRunning, state)
+	require.Equal(t, sessionStateRunning, state)
 	require.NotNil(t, subscription.session)
 
 	subscription.releaseSession()
@@ -172,12 +172,15 @@ func Test_SubscriptionOnDeliveryReleaseAcceptsAndSignalsTimeout(t *testing.T) {
 		Connection:       connection,
 		ActiveMessages:   util.NewConcurrentMap(),
 	}
-	subscription := &Subscription{ctx: ctx, source: newTestQueueSource(), bd: bd}
+	subscription := &ConsumerSessionManager{
+		SessionManager: SessionManager{ctx: ctx, bd: bd},
+		source:         newTestQueueSource(),
+	}
 
 	_, deliveryTimeout, state, transitionErr := subscription.createConsumer(testBindingQueueName)
 
 	require.Nil(t, transitionErr)
-	assert.Equal(t, subscribeStateNone, state)
+	assert.Equal(t, sessionStateNone, state)
 	require.NotNil(t, consumerOptions)
 	require.NotNil(t, consumerOptions.OnDeliveryRelease)
 	subscription.session = subscription.startReceiving(consumer, testBindingQueueName, deliveryTimeout)
@@ -225,7 +228,7 @@ func Test_SubscriptionRecoveringAndStoppingReleaseSession(t *testing.T) {
 			}
 			subscription := newTestSubscription(t, ctx, newTestQueueSource(), consumer, nil)
 			state, _ := subscription.starting()
-			require.Equal(t, subscribeStateRunning, state)
+			require.Equal(t, sessionStateRunning, state)
 
 			if name == "recovering" {
 				subscription.recovering()
@@ -261,7 +264,7 @@ func Test_SubscriptionRunningLogsConsumerErrors(t *testing.T) {
 
 	state, _ := runStarted(subscription)
 
-	assert.Equal(t, subscribeStateStopping, state)
+	assert.Equal(t, sessionStateStopping, state)
 	output := string(logger.GetOutput())
 	assert.Contains(t, output, "link detach failed")
 	assert.Contains(t, output, "orders.quorum")
@@ -281,7 +284,7 @@ func Test_SubscriptionRunningCancellationStopsReceiveWorker(t *testing.T) {
 	}
 	source := newTestQueueSource()
 	subscription := newTestSubscription(t, ctx, source, consumer, nil)
-	result := make(chan subscribeState, 1)
+	result := make(chan sessionState, 1)
 	go func() {
 		state, _ := runStarted(subscription)
 		result <- state
@@ -295,7 +298,7 @@ func Test_SubscriptionRunningCancellationStopsReceiveWorker(t *testing.T) {
 	cancel()
 	select {
 	case state := <-result:
-		assert.Equal(t, subscribeStateStopping, state)
+		assert.Equal(t, sessionStateStopping, state)
 	case <-time.After(time.Second):
 		t.Fatal("running did not stop after context cancellation")
 	}
@@ -329,10 +332,10 @@ func Test_SubscriptionRunningCancellationUnblocksMessageForwarding(t *testing.T)
 	}
 	source := newTestQueueSource()
 	subscription := newTestSubscription(t, ctx, source, consumer, make(chan *pb.Message))
-	otherSubscription := &Subscription{}
+	otherSubscription := &ConsumerSessionManager{}
 	otherDelivery := &activeDelivery{subscription: otherSubscription, delivery: delivery}
 	subscription.bd.ActiveMessages.Add("other-subscription-message", otherDelivery)
-	result := make(chan subscribeState, 1)
+	result := make(chan sessionState, 1)
 	go func() {
 		state, _ := runStarted(subscription)
 		result <- state
@@ -342,7 +345,7 @@ func Test_SubscriptionRunningCancellationUnblocksMessageForwarding(t *testing.T)
 	cancel()
 	select {
 	case state := <-result:
-		assert.Equal(t, subscribeStateStopping, state)
+		assert.Equal(t, sessionStateStopping, state)
 	case <-time.After(time.Second):
 		t.Fatal("message forwarding remained blocked after cancellation")
 	}
@@ -377,7 +380,7 @@ func Test_SubscriptionRunningReceiveErrorUnblocksMessageForwarding(t *testing.T)
 	}
 	source := newTestQueueSource()
 	subscription := newTestSubscription(t, ctx, source, consumer, make(chan *pb.Message))
-	result := make(chan subscribeState, 1)
+	result := make(chan sessionState, 1)
 	go func() {
 		state, _ := runStarted(subscription)
 		result <- state
@@ -392,7 +395,7 @@ func Test_SubscriptionRunningReceiveErrorUnblocksMessageForwarding(t *testing.T)
 	close(failReceive)
 	select {
 	case state := <-result:
-		assert.Equal(t, subscribeStateRecovering, state)
+		assert.Equal(t, sessionStateRecovering, state)
 	case <-time.After(time.Second):
 		t.Fatal("receive error did not unblock forwarding")
 	}
@@ -429,7 +432,7 @@ func Test_SubscriptionRunningReceiveErrorCleansOwnedDeliveries(t *testing.T) {
 
 	state, err := runStarted(subscription)
 
-	assert.Equal(t, subscribeStateRecovering, state)
+	assert.Equal(t, sessionStateRecovering, state)
 	assert.Nil(t, err)
 	require.NotNil(t, subscription.lastRecoveryError)
 	assert.EqualError(t, subscription.lastRecoveryError.err, "receiver failed")
@@ -441,7 +444,7 @@ func Test_SubscriptionRunningReceiveErrorCleansOwnedDeliveries(t *testing.T) {
 	}
 	subscription.bd.provider = waitForConnectProviderStub{wait: func(context.Context) bool { return true }}
 	state, err = subscription.recovering()
-	assert.Equal(t, subscribeStateStarting, state)
+	assert.Equal(t, sessionStateStarting, state)
 	assert.Nil(t, err)
 }
 
@@ -458,13 +461,13 @@ func Test_ConsumerRecoveryBackoff(t *testing.T) {
 		{attempt: 6, want: 2 * time.Second},
 	}
 	for _, test := range tests {
-		assert.Equal(t, test.want, consumerRecoveryBackoff(test.attempt))
+		assert.Equal(t, test.want, recoveryBackoff(test.attempt))
 	}
 }
 
 func Test_SubscriptionRecoveringStopsAfterRetryLimit(t *testing.T) {
 	waitCalled := false
-	subscription := &Subscription{
+	subscription := &ConsumerSessionManager{
 		ctx:    context.Background(),
 		source: &pb.Source{Name: testBindingQueueName},
 		bd: &BrokerDetails{
@@ -474,8 +477,8 @@ func Test_SubscriptionRecoveringStopsAfterRetryLimit(t *testing.T) {
 				return true
 			}},
 		},
-		recoveryAttempts: maxConsumerRecoveryAttempts - 1,
-		lastRecoveryError: &subscribeStateTransitionError{
+		recoveryAttempts: maxRecoveryAttempts - 1,
+		lastRecoveryError: &sessionStateTransitionError{
 			err: errors.New("permission denied"),
 			msg: "consumer creation failed",
 		},
@@ -483,7 +486,7 @@ func Test_SubscriptionRecoveringStopsAfterRetryLimit(t *testing.T) {
 
 	state, err := subscription.recovering()
 
-	assert.Equal(t, subscribeStateStopping, state)
+	assert.Equal(t, sessionStateStopping, state)
 	assert.Same(t, subscription.lastRecoveryError, err)
 	assert.False(t, waitCalled)
 }
@@ -500,12 +503,12 @@ func Test_SubscriptionRecoveringWaitsForConnection(t *testing.T) {
 		}},
 	}
 	bd.setConnectionState(provider.CONNECTED)
-	subscription := &Subscription{ctx: ctx, source: &pb.Source{Name: testBindingQueueName}, bd: bd}
+	subscription := &ConsumerSessionManager{ctx: ctx, source: &pb.Source{Name: testBindingQueueName}, bd: bd}
 
 	state, err := subscription.recovering()
 
 	assert.Nil(t, err)
-	assert.Equal(t, subscribeStateStarting, state)
+	assert.Equal(t, sessionStateStarting, state)
 	assert.True(t, waitCalled)
 }
 
@@ -515,11 +518,11 @@ func Test_SubscriptionRecoveringStopsWhenConnectionCannotRecover(t *testing.T) {
 		ClientIdentifier: testSubscriptionClient,
 		provider:         waitForConnectProviderStub{wait: func(context.Context) bool { return false }},
 	}
-	subscription := &Subscription{ctx: ctx, source: &pb.Source{Name: testBindingQueueName}, bd: bd}
+	subscription := &ConsumerSessionManager{ctx: ctx, source: &pb.Source{Name: testBindingQueueName}, bd: bd}
 
 	state, err := subscription.recovering()
 
-	assert.Equal(t, subscribeStateStopping, state)
+	assert.Equal(t, sessionStateStopping, state)
 	require.Error(t, err)
 	assert.EqualError(t, err.err, "broker connection is unavailable")
 }
@@ -535,11 +538,11 @@ func Test_SubscriptionRecoveringStopsOnCancellation(t *testing.T) {
 			return true
 		}},
 	}
-	subscription := &Subscription{ctx: ctx, source: &pb.Source{Name: testBindingQueueName}, bd: bd}
+	subscription := &ConsumerSessionManager{ctx: ctx, source: &pb.Source{Name: testBindingQueueName}, bd: bd}
 
 	state, err := subscription.recovering()
 
-	assert.Equal(t, subscribeStateStopping, state)
+	assert.Equal(t, sessionStateStopping, state)
 	assert.Nil(t, err)
 	assert.False(t, waitCalled)
 }
@@ -551,58 +554,58 @@ func Test_SubscriptionRunningRejectsNilConsumer(t *testing.T) {
 
 	state, err := runStarted(subscription)
 
-	assert.Equal(t, subscribeStateStopping, state)
+	assert.Equal(t, sessionStateStopping, state)
 	require.Error(t, err)
 	assert.ErrorContains(t, err.err, "nil consumer")
 }
 
 func Test_SubscriptionRunningStopsWhenConnectionIsGone(t *testing.T) {
 	source := newTestQueueSource()
-	bd := &BrokerDetails{ctx: context.Background(), ClientIdentifier: testSubscriptionClient, subscriptions: util.NewConcurrentMap()}
-	subscription := &Subscription{ctx: context.Background(), source: source, bd: bd}
+	bd := &BrokerDetails{ctx: context.Background(), ClientIdentifier: testSubscriptionClient, consumerSessionManagers: util.NewConcurrentMap()}
+	subscription := &ConsumerSessionManager{ctx: context.Background(), source: source, bd: bd}
 
 	state, err := runStarted(subscription)
 
 	assert.Nil(t, err)
-	assert.Equal(t, subscribeStateStopping, state)
+	assert.Equal(t, sessionStateStopping, state)
 }
 
 func Test_SubscriptionStoppingKeepsReplacementSubscription(t *testing.T) {
 	source := newTestQueueSource()
-	bd := &BrokerDetails{subscriptions: util.NewConcurrentMap()}
-	old := &Subscription{source: source, bd: bd}
-	replacement := &Subscription{source: source, bd: bd}
-	bd.subscriptions.Add(subscriptionKey(source), replacement)
+	bd := &BrokerDetails{consumerSessionManagers: util.NewConcurrentMap()}
+	old := &ConsumerSessionManager{source: source, bd: bd}
+	replacement := &ConsumerSessionManager{source: source, bd: bd}
+	bd.consumerSessionManagers.Add(subscriptionKey(source), replacement)
 
 	state, err := old.stopping()
 
 	assert.Nil(t, err)
-	assert.Equal(t, subscribeStateStopped, state)
-	got, ok := bd.subscriptions.Get(subscriptionKey(source))
+	assert.Equal(t, sessionStateStopped, state)
+	got, ok := bd.consumerSessionManagers.Get(subscriptionKey(source))
 	require.True(t, ok)
 	assert.Same(t, replacement, got)
 
 	_, _ = replacement.stopping()
-	_, ok = bd.subscriptions.Get(subscriptionKey(source))
+	_, ok = bd.consumerSessionManagers.Get(subscriptionKey(source))
 	assert.False(t, ok)
 }
 
 func Test_SubscriptionNotifyKeepsStopping(t *testing.T) {
-	subscription := &Subscription{}
+	subscription := &ConsumerSessionManager{}
 
-	subscription.notify(subscribeStateRecovering, 1)
-	subscription.notify(subscribeStateStopping, 0)
-	subscription.notify(subscribeStateRecovering, 2)
-	subscription.notify(subscribeStateRunning, 0) // not a connection-driven state
+	subscription.notify(sessionStateRecovering, 1)
+	subscription.notify(sessionStateStopping, 0)
+	subscription.notify(sessionStateRecovering, 2)
+	subscription.notify(sessionStateRunning, 0) // not a connection-driven state
 
 	event, _ := subscription.takePendingEvent()
-	assert.Equal(t, subscribeStateStopping, event)
+	assert.Equal(t, sessionStateStopping, event)
 	event, _ = subscription.takePendingEvent()
-	assert.Equal(t, subscribeStateNone, event)
+	assert.Equal(t, sessionStateNone, event)
 }
 
 func Test_SubscriptionRunningReturnsStateRequestedByEvent(t *testing.T) {
-	for _, requested := range []subscribeState{subscribeStateRecovering, subscribeStateStopping} {
+	for _, requested := range []sessionState{sessionStateRecovering, sessionStateStopping} {
 		t.Run(requested.String(), func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -617,7 +620,7 @@ func Test_SubscriptionRunningReturnsStateRequestedByEvent(t *testing.T) {
 			}
 			source := newTestQueueSource()
 			subscription := newTestSubscription(t, ctx, source, consumer, nil)
-			result := make(chan subscribeState, 1)
+			result := make(chan sessionState, 1)
 			go func() {
 				state, _ := runStarted(subscription)
 				result <- state
@@ -643,8 +646,8 @@ func Test_SubscriptionRunningReturnsStateRequestedByEvent(t *testing.T) {
 
 func Test_SubscriptionRecoveringStopsOnStoppingEvent(t *testing.T) {
 	waitCalled := false
-	newSub := func() *Subscription {
-		return &Subscription{
+	newSub := func() *ConsumerSessionManager {
+		return &ConsumerSessionManager{
 			ctx:    context.Background(),
 			source: &pb.Source{Name: testBindingQueueName},
 			bd: &BrokerDetails{provider: waitForConnectProviderStub{wait: func(context.Context) bool {
@@ -656,12 +659,12 @@ func Test_SubscriptionRecoveringStopsOnStoppingEvent(t *testing.T) {
 
 	t.Run("queued before recovering", func(t *testing.T) {
 		subscription := newSub()
-		subscription.notify(subscribeStateStopping, 0)
+		subscription.notify(sessionStateStopping, 0)
 
 		state, err := subscription.recovering()
 
 		assert.Nil(t, err)
-		assert.Equal(t, subscribeStateStopping, state)
+		assert.Equal(t, sessionStateStopping, state)
 		assert.False(t, waitCalled)
 	})
 
@@ -669,13 +672,13 @@ func Test_SubscriptionRecoveringStopsOnStoppingEvent(t *testing.T) {
 		subscription := newSub()
 		go func() {
 			time.Sleep(10 * time.Millisecond)
-			subscription.notify(subscribeStateStopping, 0)
+			subscription.notify(sessionStateStopping, 0)
 		}()
 
 		state, err := subscription.recovering()
 
 		assert.Nil(t, err)
-		assert.Equal(t, subscribeStateStopping, state)
+		assert.Equal(t, sessionStateStopping, state)
 		assert.False(t, waitCalled)
 	})
 }
@@ -692,10 +695,10 @@ func Test_SubscriptionRunningDiscardsStaleRecoveringEvent(t *testing.T) {
 	}
 	source := newTestQueueSource()
 	subscription := newTestSubscription(t, ctx, source, consumer, nil)
-	subscription.consumerGeneration = subscription.bd.setConnectionState(provider.CONNECTING)
+	subscription.connectionGeneration = subscription.bd.setConnectionState(provider.CONNECTING)
 	subscription.bd.setConnectionState(provider.CONNECTED)
-	subscription.notify(subscribeStateRecovering, subscription.consumerGeneration)
-	result := make(chan subscribeState, 1)
+	subscription.notify(sessionStateRecovering, subscription.connectionGeneration)
+	result := make(chan sessionState, 1)
 	go func() {
 		state, _ := runStarted(subscription)
 		result <- state
@@ -707,22 +710,22 @@ func Test_SubscriptionRunningDiscardsStaleRecoveringEvent(t *testing.T) {
 	case <-time.After(100 * time.Millisecond):
 	}
 	cancel()
-	assert.Equal(t, subscribeStateStopping, <-result)
+	assert.Equal(t, sessionStateStopping, <-result)
 }
 
 func Test_SubscriptionRunningDoesNotDiscardNewReconnect(t *testing.T) {
 	ctx := context.Background()
 	connection := &rabbitMQAMQP10ConnectionMock{}
 	connection.On("NewConsumer", ctx, mock.Anything, mock.Anything).Return(nil, nil).Maybe()
-	bd := &BrokerDetails{Connection: connection, subscriptions: util.NewConcurrentMap()}
+	bd := &BrokerDetails{Connection: connection, consumerSessionManagers: util.NewConcurrentMap()}
 	generation := bd.setConnectionState(provider.CONNECTING)
-	subscription := &Subscription{ctx: ctx, source: &pb.Source{Name: testBindingQueueName}, bd: bd}
-	subscription.notify(subscribeStateRecovering, generation)
+	subscription := &ConsumerSessionManager{ctx: ctx, source: &pb.Source{Name: testBindingQueueName}, bd: bd}
+	subscription.notify(sessionStateRecovering, generation)
 
 	state, err := runStarted(subscription)
 
 	assert.Nil(t, err)
-	assert.Equal(t, subscribeStateRecovering, state)
+	assert.Equal(t, sessionStateRecovering, state)
 	connection.AssertNotCalled(t, "NewConsumer", mock.Anything, mock.Anything, mock.Anything)
 }
 
@@ -730,22 +733,22 @@ func Test_SubscriptionRecoverySnapshotRejectsNewReconnect(t *testing.T) {
 	ctx := context.Background()
 	connection := &rabbitMQAMQP10ConnectionMock{}
 	bd := &BrokerDetails{
-		Connection:    connection,
-		subscriptions: util.NewConcurrentMap(),
-		provider:      waitForConnectProviderStub{wait: func(context.Context) bool { return true }},
+		Connection:              connection,
+		consumerSessionManagers: util.NewConcurrentMap(),
+		provider:                waitForConnectProviderStub{wait: func(context.Context) bool { return true }},
 	}
 	bd.setConnectionState(provider.CONNECTED)
-	subscription := &Subscription{ctx: ctx, source: &pb.Source{Name: testBindingQueueName}, bd: bd}
+	subscription := &ConsumerSessionManager{ctx: ctx, source: &pb.Source{Name: testBindingQueueName}, bd: bd}
 	state, err := subscription.recovering()
 	require.Nil(t, err)
-	require.Equal(t, subscribeStateStarting, state)
+	require.Equal(t, sessionStateStarting, state)
 
 	generation := bd.setConnectionState(provider.CONNECTING)
-	subscription.notify(subscribeStateRecovering, generation)
+	subscription.notify(sessionStateRecovering, generation)
 	state, err = runStarted(subscription)
 
 	assert.Nil(t, err)
-	assert.Equal(t, subscribeStateRecovering, state)
+	assert.Equal(t, sessionStateRecovering, state)
 	connection.AssertNotCalled(t, "NewConsumer", mock.Anything, mock.Anything, mock.Anything)
 }
 
@@ -762,38 +765,38 @@ func Test_SubscriptionRecoveryRechecksConnectedSnapshot(t *testing.T) {
 		}
 		return true
 	}}
-	subscription := &Subscription{ctx: context.Background(), source: &pb.Source{Name: testBindingQueueName}, bd: bd}
+	subscription := &ConsumerSessionManager{ctx: context.Background(), source: &pb.Source{Name: testBindingQueueName}, bd: bd}
 
 	state, err := subscription.recovering()
 
 	assert.Nil(t, err)
-	assert.Equal(t, subscribeStateStarting, state)
+	assert.Equal(t, sessionStateStarting, state)
 	assert.Equal(t, 2, calls)
-	assert.Equal(t, uint64(1), subscription.consumerGeneration)
+	assert.Equal(t, uint64(1), subscription.connectionGeneration)
 }
 
 func Test_SubscriptionStartingDuringReconnect(t *testing.T) {
 	connection := &rabbitMQAMQP10ConnectionMock{}
-	bd := &BrokerDetails{Connection: connection, subscriptions: util.NewConcurrentMap()}
+	bd := &BrokerDetails{Connection: connection, consumerSessionManagers: util.NewConcurrentMap()}
 	bd.setConnectionState(provider.CONNECTING)
 	source := &pb.Source{Name: testBindingQueueName, Address: &pb.Address{Name: testBindingQueueName, Type: pb.Address_TOPIC}}
-	subscription := &Subscription{ctx: context.Background(), source: source, bd: bd}
+	subscription := &ConsumerSessionManager{ctx: context.Background(), source: source, bd: bd}
 
 	state, err := runStarted(subscription)
 
 	assert.Nil(t, err)
-	assert.Equal(t, subscribeStateRecovering, state)
+	assert.Equal(t, sessionStateRecovering, state)
 	connection.AssertNotCalled(t, "NewConsumer", mock.Anything, mock.Anything, mock.Anything)
 }
 
 func Test_SubscriptionNotifyRetainsNewestGeneration(t *testing.T) {
-	subscription := &Subscription{}
-	subscription.notify(subscribeStateRecovering, 3)
-	subscription.notify(subscribeStateRecovering, 2)
+	subscription := &ConsumerSessionManager{}
+	subscription.notify(sessionStateRecovering, 3)
+	subscription.notify(sessionStateRecovering, 2)
 
-	assert.Equal(t, subscribeStateRecovering, subscription.takeEventAfter(2))
-	subscription.notify(subscribeStateRecovering, 2)
-	assert.Equal(t, subscribeStateNone, subscription.takeEventAfter(2))
+	assert.Equal(t, sessionStateRecovering, subscription.takeEventAfter(2))
+	subscription.notify(sessionStateRecovering, 2)
+	assert.Equal(t, sessionStateNone, subscription.takeEventAfter(2))
 }
 
 func Test_SubscriptionReconnectDuringConsumerCreation(t *testing.T) {
@@ -813,10 +816,10 @@ func Test_SubscriptionReconnectDuringConsumerCreation(t *testing.T) {
 		close(creating)
 		<-release
 	}).Return(consumer, nil).Once()
-	bd := &BrokerDetails{Connection: connection, ActiveMessages: util.NewConcurrentMap(), subscriptions: util.NewConcurrentMap()}
+	bd := &BrokerDetails{Connection: connection, ActiveMessages: util.NewConcurrentMap(), consumerSessionManagers: util.NewConcurrentMap()}
 	bd.setConnectionState(provider.CONNECTED)
-	subscription := &Subscription{ctx: ctx, source: &pb.Source{Name: testBindingQueueName}, bd: bd}
-	result := make(chan subscribeState, 1)
+	subscription := &ConsumerSessionManager{ctx: ctx, source: &pb.Source{Name: testBindingQueueName}, bd: bd}
+	result := make(chan sessionState, 1)
 	go func() {
 		state, _ := runStarted(subscription)
 		result <- state
@@ -828,12 +831,12 @@ func Test_SubscriptionReconnectDuringConsumerCreation(t *testing.T) {
 	}
 	generation := bd.setConnectionState(provider.CONNECTING)
 	bd.setConnectionState(provider.CONNECTED)
-	subscription.notify(subscribeStateRecovering, generation)
+	subscription.notify(sessionStateRecovering, generation)
 	close(release)
 
 	select {
 	case state := <-result:
-		assert.Equal(t, subscribeStateRecovering, state)
+		assert.Equal(t, sessionStateRecovering, state)
 	case <-time.After(time.Second):
 		t.Fatal("running did not handle reconnect during consumer creation")
 	}
@@ -864,14 +867,14 @@ func Test_ConnectionEventsDriveSubscriptionLifecycle(t *testing.T) {
 	connection.On("NewConsumer", ctx, mock.Anything, mock.Anything).Return(first, nil).Once()
 	connection.On("NewConsumer", ctx, mock.Anything, mock.Anything).Return(second, nil).Once()
 	bd := &BrokerDetails{
-		ctx:              ctx,
-		ClientIdentifier: "lifecycle-test",
-		Connection:       connection,
-		ActiveMessages:   util.NewConcurrentMap(),
-		subscriptions:    util.NewConcurrentMap(),
-		stateChannel:     make(chan *ramqp10.StateChanged, 5),
-		shutdownChan:     make(chan struct{}),
-		provider:         waitForConnectProviderStub{wait: func(context.Context) bool { return true }},
+		ctx:                     ctx,
+		ClientIdentifier:        "lifecycle-test",
+		Connection:              connection,
+		ActiveMessages:          util.NewConcurrentMap(),
+		consumerSessionManagers: util.NewConcurrentMap(),
+		stateChannel:            make(chan *ramqp10.StateChanged, 5),
+		shutdownChan:            make(chan struct{}),
+		provider:                waitForConnectProviderStub{wait: func(context.Context) bool { return true }},
 	}
 	bd.setConnectionState(provider.CONNECTED)
 	go bd.watchConnection()
@@ -912,7 +915,7 @@ func Test_ConnectionEventsDriveSubscriptionLifecycle(t *testing.T) {
 	default:
 		t.Fatal("replacement consumer was not closed")
 	}
-	assert.Equal(t, 0, bd.subscriptions.Length())
+	assert.Equal(t, 0, bd.consumerSessionManagers.Length())
 	assert.Equal(t, int64(0), bd.ActiveStreams.Load())
 	connection.AssertExpectations(t)
 }
@@ -931,7 +934,7 @@ func Test_BrokerDetailsSubscribeCountsActiveStream(t *testing.T) {
 	}
 	connection := &rabbitMQAMQP10ConnectionMock{}
 	connection.On("NewConsumer", ctx, mock.Anything, mock.Anything).Return(consumer, nil).Once()
-	bd := &BrokerDetails{ctx: ctx, Connection: connection, ActiveMessages: util.NewConcurrentMap(), subscriptions: util.NewConcurrentMap()}
+	bd := &BrokerDetails{ctx: ctx, Connection: connection, ActiveMessages: util.NewConcurrentMap(), consumerSessionManagers: util.NewConcurrentMap()}
 	bd.setConnectionState(provider.CONNECTED)
 	source := newTestQueueSource()
 	result := make(chan error, 1)
@@ -955,7 +958,7 @@ func Test_BrokerDetailsSubscribeCountsActiveStream(t *testing.T) {
 }
 
 func Test_BrokerDetailsSubscribeDoesNotLeakStreamCountWhenNotStarted(t *testing.T) {
-	bd := &BrokerDetails{subscriptions: util.NewConcurrentMap()}
+	bd := &BrokerDetails{consumerSessionManagers: util.NewConcurrentMap()}
 	bd.ClientDisconnect.Store(true)
 	source := &pb.Source{Name: testBindingQueueName, Address: &pb.Address{Name: testBindingQueueName}}
 
@@ -981,7 +984,7 @@ func Test_SubscriptionRecoveryAttemptsReset(t *testing.T) {
 
 		state, _ := runStarted(subscription)
 
-		assert.Equal(t, subscribeStateRecovering, state)
+		assert.Equal(t, sessionStateRecovering, state)
 		assert.Equal(t, 3, subscription.recoveryAttempts)
 	})
 
@@ -994,7 +997,7 @@ func Test_SubscriptionRecoveryAttemptsReset(t *testing.T) {
 
 		state, _ := runStarted(subscription)
 
-		assert.Equal(t, subscribeStateRecovering, state)
+		assert.Equal(t, sessionStateRecovering, state)
 		assert.Equal(t, 0, subscription.recoveryAttempts)
 		assert.NotNil(t, subscription.lastRecoveryError)
 	})
@@ -1011,17 +1014,17 @@ func Test_SubscriptionRecoveryAttemptsReset(t *testing.T) {
 		}
 		subscription := newTestSubscription(t, ctx, source, consumer, nil)
 		subscription.recoveryAttempts = 4
-		subscription.lastRecoveryError = &subscribeStateTransitionError{msg: "old"}
-		result := make(chan subscribeState, 1)
+		subscription.lastRecoveryError = &sessionStateTransitionError{msg: "old"}
+		result := make(chan sessionState, 1)
 		go func() {
 			state, _ := runStarted(subscription)
 			result <- state
 		}()
 		time.Sleep(20 * time.Millisecond)
 
-		subscription.notify(subscribeStateRecovering, 1)
+		subscription.notify(sessionStateRecovering, 1)
 
-		assert.Equal(t, subscribeStateRecovering, <-result)
+		assert.Equal(t, sessionStateRecovering, <-result)
 		assert.Equal(t, 0, subscription.recoveryAttempts)
 		assert.Nil(t, subscription.lastRecoveryError)
 	})
@@ -1032,11 +1035,11 @@ func newDisconnectTestBrokerDetails(t *testing.T) (*BrokerDetails, *rabbitMQAMQP
 	connection := &rabbitMQAMQP10ConnectionMock{}
 	connection.On("Close", mock.Anything).Return(nil).Once()
 	bd := &BrokerDetails{
-		ctx:              context.Background(),
-		ClientIdentifier: testSubscriptionClient,
-		Connection:       connection,
-		subscriptions:    util.NewConcurrentMap(),
-		provider:         waitForConnectProviderStub{wait: func(context.Context) bool { return true }},
+		ctx:                     context.Background(),
+		ClientIdentifier:        testSubscriptionClient,
+		Connection:              connection,
+		consumerSessionManagers: util.NewConcurrentMap(),
+		provider:                waitForConnectProviderStub{wait: func(context.Context) bool { return true }},
 	}
 	bd.setConnectionState(provider.CONNECTED)
 	return bd, connection
@@ -1058,7 +1061,7 @@ func Test_BrokerDetailsDisconnectStopsRunningSubscription(t *testing.T) {
 	require.True(t, ok)
 	// The mock connection never fails Receive, so only the notification can stop the subscription.
 	connection.On("Close", mock.Anything).Return(nil).Once()
-	result := make(chan subscribeState, 1)
+	result := make(chan sessionState, 1)
 	go func() {
 		state, _ := runStarted(subscription)
 		result <- state
@@ -1073,7 +1076,7 @@ func Test_BrokerDetailsDisconnectStopsRunningSubscription(t *testing.T) {
 
 	select {
 	case state := <-result:
-		assert.Equal(t, subscribeStateStopping, state)
+		assert.Equal(t, sessionStateStopping, state)
 	case <-time.After(time.Second):
 		t.Fatal("running subscription did not stop on disconnect")
 	}
@@ -1089,9 +1092,9 @@ func Test_BrokerDetailsDisconnectInterruptsRecoveryBackoff(t *testing.T) {
 	bd, _ := newDisconnectTestBrokerDetails(t)
 	source := newTestQueueSource()
 	// Attempt 4 backs off for 800ms, so only the notification can end it sooner.
-	subscription := &Subscription{ctx: context.Background(), source: source, bd: bd, recoveryAttempts: 3}
-	bd.subscriptions.Add(subscriptionKey(source), subscription)
-	result := make(chan subscribeState, 1)
+	subscription := &ConsumerSessionManager{ctx: context.Background(), source: source, bd: bd, recoveryAttempts: 3}
+	bd.consumerSessionManagers.Add(subscriptionKey(source), subscription)
+	result := make(chan sessionState, 1)
 	go func() {
 		state, _ := subscription.recovering()
 		result <- state
@@ -1102,7 +1105,7 @@ func Test_BrokerDetailsDisconnectInterruptsRecoveryBackoff(t *testing.T) {
 
 	select {
 	case state := <-result:
-		assert.Equal(t, subscribeStateStopping, state)
+		assert.Equal(t, sessionStateStopping, state)
 	case <-time.After(400 * time.Millisecond):
 		t.Fatal("recovering subscription waited out its backoff after disconnect")
 	}
@@ -1112,12 +1115,12 @@ func Test_BrokerDetailsDisconnectNotifiesEverySubscription(t *testing.T) {
 	bd, _ := newDisconnectTestBrokerDetails(t)
 	queueSource := newTestQueueSource()
 	otherSource := &pb.Source{Name: testBindingStreamName, Type: pb.Source_QUEUE, Address: &pb.Address{Name: testBindingStreamName, Type: pb.Address_TOPIC}}
-	subscriptions := []*Subscription{
+	subscriptions := []*ConsumerSessionManager{
 		{ctx: context.Background(), source: queueSource, bd: bd},
 		{ctx: context.Background(), source: otherSource, bd: bd},
 	}
 	for _, subscription := range subscriptions {
-		bd.subscriptions.Add(subscriptionKey(subscription.source), subscription)
+		bd.consumerSessionManagers.Add(subscriptionKey(subscription.source), subscription)
 	}
 
 	bd.disconnect()
@@ -1128,11 +1131,11 @@ func Test_BrokerDetailsDisconnectNotifiesEverySubscription(t *testing.T) {
 }
 
 func Test_BrokerDetailsDisconnectSkipsNotificationWhenAlreadyDisconnected(t *testing.T) {
-	bd := &BrokerDetails{ctx: context.Background(), subscriptions: util.NewConcurrentMap()}
+	bd := &BrokerDetails{ctx: context.Background(), consumerSessionManagers: util.NewConcurrentMap()}
 	bd.setConnectionState(provider.DISCONNECTED)
 	source := newTestQueueSource()
-	subscription := &Subscription{ctx: context.Background(), source: source, bd: bd}
-	bd.subscriptions.Add(subscriptionKey(source), subscription)
+	subscription := &ConsumerSessionManager{ctx: context.Background(), source: source, bd: bd}
+	bd.consumerSessionManagers.Add(subscriptionKey(source), subscription)
 
 	bd.disconnect()
 

@@ -765,6 +765,55 @@ func Test_streamSubscribe_NewConsumerResult(t *testing.T) {
 	}
 }
 
+func Test_streamSubscribeStopsBlockedDeliveryOnCancellation(t *testing.T) {
+	address := stockAddress()
+	address.Type = pb.Address_STREAM
+	source := &pb.Source{
+		Name:          "srcname",
+		Address:       address,
+		Options:       map[string]string{"Offset": "0"},
+		Type:          pb.Source_STREAM,
+		PrefetchCount: 1,
+	}
+	consumer := &streamConsumerMock{}
+	consumer.On("Close").Return(nil)
+	streamConn := &streamConnectionMock{}
+	streamConn.On("IsClosed").Return(false).Twice()
+	streamConn.On("DeclareStream").Return(nil).Once()
+	streamConn.On("NewConsumer", source.GetName(), source.GetName(), "0", mock.Anything, false).
+		Return(consumer, nil).Once()
+
+	bd := &BrokerDetails{
+		StreamConnection: streamConn,
+	}
+	bd.ActiveMessages = util.NewConcurrentMap()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	messageChannel := make(chan *pb.Message)
+	done := make(chan *pb.Error, 1)
+	go func() {
+		done <- NewAMQP091Provider().(*amqp091provider).streamSubscribe(ctx, bd, source, messageChannel)
+	}()
+
+	assert.Eventually(t, func() bool {
+		return bd.ActiveMessages.Length() == 1
+	}, time.Second, time.Millisecond, "delivery should be registered while forwarding is blocked")
+	cancel()
+
+	select {
+	case err := <-done:
+		assert.Nil(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("stream subscription did not stop after cancellation")
+	}
+	assert.Zero(t, bd.ActiveMessages.Length(), "cancelled delivery should not remain active")
+	assert.Zero(t, bd.consumed.Load(), "cancelled delivery should not count as consumed")
+	assert.Zero(t, bd.ActiveStreams.Load())
+	consumer.AssertExpectations(t)
+	streamConn.AssertExpectations(t)
+}
+
 func Test_SubscribeStreamAutoDeleteOrExclusive(t *testing.T) {
 	prov := NewAMQP091Provider()
 
