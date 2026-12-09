@@ -3356,14 +3356,14 @@ func stockAmqpMessage(msg *pb.Message) amqp091Message {
 
 	return expectedMsg
 }
-func TestCopyHeaderToTimestamp(t *testing.T) {
+func TestAddDeliveryHeaders(t *testing.T) {
 	address := stockAddress()
 	msg := stockMessage(address)
 	msg.Headers = make(map[string]string)
-	msg.Headers[rabbitReceivedTimeHeaderName] = "test-timestamp-value"
-	addTimeStampHeader(msg.Headers)
-	// Assert that the new header is set
-	assert.Equal(t, msg.Headers[rabbitReceivedTimeHeaderName], msg.Headers[timeStampInMSHeaderName])
+	msg.Headers[rabbitstream.ReceivedTimeHeaderName] = "test-timestamp-value"
+	msg.Headers = rabbitstream.AddDeliveryHeaders(msg.Headers, 42)
+	assert.Equal(t, "42", msg.Headers[rabbitstream.OffsetHeaderName])
+	assert.Equal(t, msg.Headers[rabbitstream.ReceivedTimeHeaderName], msg.Headers[rabbitstream.TimestampInMSHeaderName])
 }
 
 // ---------------------------------------------------------------------------

@@ -18,6 +18,7 @@ var cleanInterval = 30 * time.Second
 // deleted a stream in over 30 seconds, disconnect it.
 // Severed client connections may hang around for up to 60
 // seconds since we are checking every 30.
+// TODO: Refactor this cleaner to manage both AMQP 0.9.1 and AMQP 1.0 connections.
 func connectionCleaner(ctx context.Context) {
 	provy, _ := provider.GetProvider("amqp091")
 	prov := provy.(*amqp091provider)

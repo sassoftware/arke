@@ -17,6 +17,11 @@ type BlockingLatch struct {
 }
 
 func NewBlockingLatch(ctx context.Context, m uint) *BlockingLatch {
+	if m == 0 {
+		// A zero maximum would block every Increment indefinitely.
+		m = 1
+	}
+
 	lock := new(sync.Mutex)
 
 	bl := &BlockingLatch{
