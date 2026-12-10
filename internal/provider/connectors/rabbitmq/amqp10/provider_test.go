@@ -799,17 +799,6 @@ func Test_SupportedSourceOptions(t *testing.T) {
 	assert.Equal(t, expected, opts)
 }
 
-func Test_SupportedStreamSourceOptions(t *testing.T) {
-	assert.NotNil(t, supportedStreamSourceOptions)
-	expected := map[string]bool{
-		"Offset":        true,
-		"MessageTTL":    true,
-		"ConsumerGroup": true,
-	}
-
-	assert.Equal(t, expected, supportedStreamSourceOptions)
-}
-
 func Test_addressToExchangeSpecification(t *testing.T) {
 	tests := []struct {
 		name         string
@@ -920,7 +909,7 @@ func Test_amqp10provider_declareExchangeRetriesAfterFailure(t *testing.T) {
 
 func Test_amqp10provider_declareExchangeAcceptsConcurrentSuccess(t *testing.T) {
 	connection := &rabbitMQAMQP10ConnectionMock{}
-	bd := &BrokerDetails{ctx: context.Background(), Connection: connection, subscriptions: util.NewConcurrentMap()}
+	bd := &BrokerDetails{ctx: context.Background(), Connection: connection, consumerSessionManagers: util.NewConcurrentMap()}
 	prov := newTestRabbitMQAMQP10Provider()
 	connection.On("DeclareExchange", bd.ctx, mock.Anything).Run(func(mock.Arguments) {
 		bd.EntityTracker().AddExchange("race")
@@ -933,7 +922,7 @@ func Test_amqp10provider_declareExchangeAcceptsConcurrentSuccess(t *testing.T) {
 func Test_amqp10provider_subscribeDeclaresExchange(t *testing.T) {
 	ctx, clientIdentifier := newTestProviderContext(t, "subscribe-declare")
 	connection := &rabbitMQAMQP10ConnectionMock{}
-	bd := &BrokerDetails{ctx: ctx, Connection: connection, subscriptions: util.NewConcurrentMap()}
+	bd := &BrokerDetails{ctx: ctx, Connection: connection, consumerSessionManagers: util.NewConcurrentMap()}
 	prov := newTestRabbitMQAMQP10Provider()
 	prov.connections.Add(clientIdentifier, bd)
 	source := &pb.Source{Name: "subscribe", Type: pb.Source_QUEUE, DeclareOnly: true, Address: &pb.Address{Name: "subscribe", Type: pb.Address_TOPIC}}
@@ -957,7 +946,7 @@ func Test_amqp10provider_subscribeRejectsMissingAddressName(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx, clientIdentifier := newTestProviderContext(t, "subscribe-missing-address")
 			connection := &rabbitMQAMQP10ConnectionMock{}
-			bd := &BrokerDetails{ctx: ctx, Connection: connection, subscriptions: util.NewConcurrentMap()}
+			bd := &BrokerDetails{ctx: ctx, Connection: connection, consumerSessionManagers: util.NewConcurrentMap()}
 			prov := newTestRabbitMQAMQP10Provider()
 			prov.connections.Add(clientIdentifier, bd)
 
@@ -973,7 +962,7 @@ func Test_amqp10provider_subscribeRejectsMissingAddressName(t *testing.T) {
 func Test_amqp10provider_subscribeReturnsDeclarationError(t *testing.T) {
 	ctx, clientIdentifier := newTestProviderContext(t, "subscribe-declare-error")
 	connection := &rabbitMQAMQP10ConnectionMock{}
-	bd := &BrokerDetails{ctx: ctx, Connection: connection, subscriptions: util.NewConcurrentMap()}
+	bd := &BrokerDetails{ctx: ctx, Connection: connection, consumerSessionManagers: util.NewConcurrentMap()}
 	prov := newTestRabbitMQAMQP10Provider()
 	prov.connections.Add(clientIdentifier, bd)
 	source := &pb.Source{Address: &pb.Address{Name: "subscribe-error", Type: pb.Address_TOPIC}}
@@ -988,7 +977,7 @@ func Test_amqp10provider_subscribeReturnsDeclarationError(t *testing.T) {
 
 func Test_amqp10provider_subscribeSkipsKnownExchange(t *testing.T) {
 	ctx, clientIdentifier := newTestProviderContext(t, "subscribe-known-exchange")
-	bd := &BrokerDetails{subscriptions: util.NewConcurrentMap()}
+	bd := &BrokerDetails{consumerSessionManagers: util.NewConcurrentMap()}
 	bd.EntityTracker().AddExchange("known")
 	prov := newTestRabbitMQAMQP10Provider()
 	prov.connections.Add(clientIdentifier, bd)
@@ -1018,11 +1007,11 @@ func Test_amqp10provider_declareExchangeAcceptsPreconditionFailure(t *testing.T)
 
 func Test_amqp10provider_declareExchangeConnectionIsolation(t *testing.T) {
 	connectionOne := &rabbitMQAMQP10ConnectionMock{}
-	bdOne := &BrokerDetails{ctx: context.Background(), Connection: connectionOne, subscriptions: util.NewConcurrentMap()}
+	bdOne := &BrokerDetails{ctx: context.Background(), Connection: connectionOne, consumerSessionManagers: util.NewConcurrentMap()}
 	connectionOne.On("DeclareExchange", bdOne.ctx, mock.Anything).Return(nil, nil).Once()
 
 	connectionTwo := &rabbitMQAMQP10ConnectionMock{}
-	bdTwo := &BrokerDetails{ctx: context.Background(), Connection: connectionTwo, subscriptions: util.NewConcurrentMap()}
+	bdTwo := &BrokerDetails{ctx: context.Background(), Connection: connectionTwo, consumerSessionManagers: util.NewConcurrentMap()}
 	connectionTwo.On("DeclareExchange", bdTwo.ctx, mock.Anything).Return(nil, nil).Once()
 
 	prov := newTestRabbitMQAMQP10Provider()

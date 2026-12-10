@@ -14,6 +14,7 @@ import (
 	pb "github.com/sassoftware/arke/api"
 	"github.com/sassoftware/arke/i18n"
 	"github.com/sassoftware/arke/internal/provider"
+	rabbitstream "github.com/sassoftware/arke/internal/provider/connectors/rabbitmq/stream"
 	"github.com/sassoftware/arke/internal/util"
 
 	"github.com/sassoftware/arke/internal/provider/connectors/amqp"
@@ -22,11 +23,12 @@ import (
 // BrokerDetails struct houses connection specific information for the broker
 type BrokerDetails struct {
 	amqp.CommonBrokerDetails
-	ctx        context.Context
-	cancel     context.CancelFunc
-	provider   provider.Provider
-	mgmtClient amqp.ManagementClientShim
-	Env        rabbitMQAMQP10EnvironmentShim
+	ctx              context.Context
+	cancel           context.CancelFunc
+	provider         provider.Provider
+	mgmtClient       amqp.ManagementClientShim
+	Env              rabbitMQAMQP10EnvironmentShim
+	StreamConnection rabbitstream.Connection
 
 	Connection rabbitMQAMQP10ConnectionShim
 
@@ -51,10 +53,12 @@ type BrokerDetails struct {
 	// TODO: Issue 216 - Create streamConnectionShim
 	// StreamConnection streamConnectionShim
 
-	stateChannel  chan *rabbitmqamqp.StateChanged
-	subscriptions *util.ConcurrentMap
-	lifecycleMu   sync.Mutex
-	generation    uint64
+	stateChannel chan *rabbitmqamqp.StateChanged
+	// consumerSessionManagers holds *ConsumerSessionManager values by subscriptionKey.
+	consumerSessionManagers *util.ConcurrentMap
+	// Lock order: bd.Lock, then manager locks, then a manager's transitionMu.
+	lifecycleMu sync.Mutex
+	generation  uint64
 
 	tlsSkipVerify bool
 	tlsConfig     *tls.Config
@@ -86,23 +90,23 @@ func (bd *BrokerDetails) watchConnection() {
 
 			switch to := change.To.(type) {
 			case *rabbitmqamqp.StateOpen:
-				// Subscriptions in Recovering wait for CONNECTED themselves.
+				// Sessions in Recovering wait for CONNECTED themselves.
 				bd.setConnectionState(provider.CONNECTED)
 			case *rabbitmqamqp.StateReconnecting:
 				generation := bd.setConnectionState(provider.CONNECTING)
-				bd.notifySubscriptions(subscribeStateRecovering, generation)
+				bd.notifySessionManagers(sessionStateRecovering, generation)
 			case *rabbitmqamqp.StateClosed:
 				if isRecoverableClose(to.GetError()) {
 					generation := bd.setConnectionState(provider.CONNECTING)
-					bd.notifySubscriptions(subscribeStateRecovering, generation)
+					bd.notifySessionManagers(sessionStateRecovering, generation)
 					continue
 				}
 				bd.setConnectionState(provider.CLOSED)
-				bd.notifySubscriptions(subscribeStateStopping, 0)
+				bd.notifySessionManagers(sessionStateStopping, 0)
 				return
 			case *rabbitmqamqp.StateClosing:
 				bd.setConnectionState(provider.CLOSED)
-				bd.notifySubscriptions(subscribeStateStopping, 0)
+				bd.notifySessionManagers(sessionStateStopping, 0)
 				return
 			}
 		}
@@ -138,15 +142,17 @@ func (bd *BrokerDetails) subscribe(ctx context.Context, source *pb.Source, mc ch
 	bd.IncrementStreamCount()
 	defer bd.DecrementStreamCount()
 
-	s := &Subscription{
-		ctx:       ctx,
-		bd:        bd,
+	s := &ConsumerSessionManager{
+		SessionManager: SessionManager{
+			ctx:   ctx,
+			bd:    bd,
+			state: newSessionStateMachine(),
+		},
 		source:    source,
-		state:     newSubscribeStateMachine(),
 		messageCh: mc,
 	}
 	s.configureStateTransitions()
-	err := s.state.transitionState(subscribeStateStarting)
+	err := s.state.transitionState(sessionStateStarting)
 	if err != nil {
 		util.Logger.Debugf("failed to initialize subscription state to starting: %v", err)
 		return err
@@ -154,18 +160,18 @@ func (bd *BrokerDetails) subscribe(ctx context.Context, source *pb.Source, mc ch
 	return nil
 }
 
-// notifySubscriptions forwards a connection state change to every subscription.
-func (bd *BrokerDetails) notifySubscriptions(newState subscribeState, generation uint64) {
-	if bd.subscriptions == nil {
+// notifySessionManagers forwards a connection state change to every session manager.
+func (bd *BrokerDetails) notifySessionManagers(newState sessionState, generation uint64) {
+	if bd.consumerSessionManagers == nil {
 		return
 	}
-	for _, subName := range bd.subscriptions.GetList() {
-		s, ok := bd.subscriptions.Get(subName)
+	for _, name := range bd.consumerSessionManagers.GetList() {
+		m, ok := bd.consumerSessionManagers.Get(name)
 		if !ok {
 			continue
 		}
-		if ss, ok := s.(*Subscription); ok && ss != nil {
-			ss.notify(newState, generation)
+		if n, ok := m.(sessionNotifier); ok && n != nil {
+			n.notify(newState, generation)
 		}
 	}
 }
@@ -199,7 +205,7 @@ func (bd *BrokerDetails) disconnect() {
 	if state := bd.State.Load(); bd.Connection == nil && (state == provider.DISCONNECTED || state == provider.CLOSED) {
 		return
 	}
-	bd.notifySubscriptions(subscribeStateStopping, 0)
+	bd.notifySessionManagers(sessionStateStopping, 0)
 
 	bd.ClientDisconnect.Store(true)
 
@@ -218,6 +224,12 @@ func (bd *BrokerDetails) disconnect() {
 			util.Logger.Warn(i18n.ErrorClosingConnection, bd.ClientIdentifier, err.Error())
 		}
 		bd.Connection = nil
+	}
+	if bd.StreamConnection != nil {
+		if err := bd.StreamConnection.Close(); err != nil {
+			util.Logger.Debugf("failed to close stream connection for client %s: %v", bd.ClientIdentifier, err)
+		}
+		bd.StreamConnection = nil
 	}
 
 	bd.setConnectionState(provider.DISCONNECTED)
