@@ -383,11 +383,9 @@ func Test_AMQP10StreamSubscribePassesConsumerSettingsAndDeliversMessages(t *test
 		Offset:     43,
 	})
 	secondMessage := <-messages
-	secondValue, ok := bd.ActiveMessages.Get(secondMessage.GetUuid())
-	require.True(t, ok)
-	secondActive, ok := secondValue.(stream.ActiveMessage)
-	require.True(t, ok)
-	secondActive.Nack()
+	require.Nil(t, prov.Nack(ctx, secondMessage.GetUuid()))
+	_, secondMessageActive := bd.ActiveMessages.Get(secondMessage.GetUuid())
+	assert.False(t, secondMessageActive, "provider Nack should clear the active stream delivery")
 	assert.Len(t, streamConn.storedOffsets, 1, "Nack must not store a committed offset")
 	assert.Equal(t, int64(2), bd.consumed.Load())
 

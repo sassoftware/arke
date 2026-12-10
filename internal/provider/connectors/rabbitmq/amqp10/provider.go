@@ -23,6 +23,7 @@ import (
 	"github.com/sassoftware/arke/i18n"
 	"github.com/sassoftware/arke/internal/provider"
 	"github.com/sassoftware/arke/internal/provider/connectors/amqp"
+	"github.com/sassoftware/arke/internal/provider/connectors/rabbitmq/stream"
 	"github.com/sassoftware/arke/internal/util"
 )
 
@@ -270,7 +271,47 @@ func (prov *rabbitMQAMQP10Provider) Ack(context.Context, string) *pb.Error {
 	return nil
 }
 
-func (prov *rabbitMQAMQP10Provider) Nack(context.Context, string) *pb.Error {
+func (prov *rabbitMQAMQP10Provider) Nack(ctx context.Context, msgid string) *pb.Error {
+	bd, err := prov.getBrokerDetails(ctx)
+	if err != nil {
+		return &pb.Error{Message: err.Error()}
+	}
+
+	value, ok := bd.ActiveMessages.Get(msgid)
+	if !ok {
+		util.Logger.Debug(i18n.NackNoMessage, bd.ClientIdentifier, msgid)
+		return &pb.Error{Message: fmt.Sprintf("No message with uuid %s", msgid)}
+	}
+
+	switch delivery := value.(type) {
+	case stream.ActiveMessage:
+		if delivery.Nack == nil {
+			return &pb.Error{Message: fmt.Sprintf("Active stream message for uuid %s has no Nack callback", msgid)}
+		}
+		// Stream Nack releases the local delivery without committing its offset.
+		delivery.Nack()
+	case *activeDelivery:
+		if delivery == nil {
+			return &pb.Error{Message: fmt.Sprintf("Invalid active delivery entry for message uuid %s", msgid)}
+		}
+		if delivery.delivery == nil {
+			bd.ActiveMessages.DeleteIfEqual(msgid, delivery)
+			return &pb.Error{Message: fmt.Sprintf("Active delivery for message uuid %s has no delivery context", msgid)}
+		}
+
+		// Nack permanently rejects the delivery; this API has no requeue or
+		// disposition modifiers.
+		err = delivery.delivery.Discard(ctx, nil)
+		bd.ActiveMessages.DeleteIfEqual(msgid, delivery)
+	default:
+		return &pb.Error{Message: fmt.Sprintf("Invalid active delivery entry for message uuid %s", msgid)}
+	}
+
+	if err != nil {
+		util.Logger.Warn(i18n.ClientNackError, err.Error(), bd.ClientIdentifier)
+		return &pb.Error{Message: err.Error()}
+	}
+	util.Logger.Debug(i18n.NackMessage, bd.ClientIdentifier, msgid)
 	return nil
 }
 
