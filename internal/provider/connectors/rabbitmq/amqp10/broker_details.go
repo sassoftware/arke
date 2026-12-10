@@ -7,7 +7,6 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
-	"fmt"
 	"sync"
 	"sync/atomic"
 
@@ -324,76 +323,4 @@ func (bd *BrokerDetails) clientID() string {
 // recordPublished counts a message the broker accepted.
 func (bd *BrokerDetails) recordPublished() {
 	bd.produced.Add(1)
-}
-
-// publish serves one provider.Publish call. The server expects exactly one
-// errChan value per message, so every received message ends in one errChan write
-// or in a returned error (which the server forwards itself). Never both.
-func (h *publisherHandle) publish(ctx context.Context, messageChannel <-chan *pb.Message, errChan chan<- *pb.Error) *pb.Error {
-	cycleEnded := &pb.Error{Message: errMsgPublisherClosed, IsFatal: true}
-	callback := h.resultCallback()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-h.down:
-			return cycleEnded
-		case msg := <-messageChannel:
-			if msg == nil {
-				return nil
-			}
-			amqpMsg, perr := buildPublishMessage(msg)
-			if perr == nil {
-				// The stream ctx only bounds the in-flight slot and the
-				// confirmation wait; the callback never touches errChan.
-				if err := h.publisher.PublishAsync(ctx, amqpMsg, callback); err != nil {
-					if ctx.Err() != nil {
-						return nil
-					}
-					h.manager.reportFailure(h, err)
-					return &pb.Error{Message: err.Error(), IsFatal: true}
-				}
-			}
-			select {
-			case errChan <- perr:
-			case <-ctx.Done():
-				return nil
-			case <-h.down:
-				return cycleEnded
-			}
-		}
-	}
-}
-
-// resultCallback handles broker outcomes after the stream loop has moved
-// on, so it only logs and counts.
-func (h *publisherHandle) resultCallback() rabbitmqamqp.PublishAsyncCallback {
-	clientID := h.stats.clientID()
-	return func(result *rabbitmqamqp.PublishResult, err error) {
-		if err != nil {
-			if !errors.Is(err, context.Canceled) {
-				util.Logger.Warn(i18n.ClientPublishError, err.Error(), clientID)
-				h.manager.reportFailure(h, err)
-			}
-			return
-		}
-		switch outcome := result.Outcome.(type) {
-		case *rabbitmqamqp.StateAccepted:
-			h.stats.recordPublished()
-			util.Logger.Trace(i18n.ClientPublished, clientID)
-		case *rabbitmqamqp.StateRejected:
-			reason := "message rejected by broker"
-			if result.MessageRejectedError != nil {
-				reason = fmt.Sprintf("%s: %v", reason, result.MessageRejectedError)
-			} else if outcome.Error != nil {
-				reason = fmt.Sprintf("%s: %v", reason, outcome.Error)
-			}
-			util.Logger.Warn(i18n.ClientPublishError, reason, clientID)
-		case *rabbitmqamqp.StateReleased:
-			util.Logger.Warn(i18n.ClientPublishError, "message released by broker", clientID)
-		default:
-			util.Logger.Warn(i18n.ClientPublishError, fmt.Sprintf("unexpected publish outcome %T", outcome), clientID)
-		}
-	}
 }

@@ -398,7 +398,7 @@ func (f *fakePublishStats) recordPublished() { f.published++ }
 func Test_publisherHandle_resultCallbackCountsOnlyAccepted(t *testing.T) {
 	stats := &fakePublishStats{}
 	h := &publisherHandle{stats: stats}
-	callback := h.resultCallback()
+	callback := h.resultCallback(&pb.Message{})
 
 	callback(&rabbitmqamqp.PublishResult{Outcome: &rabbitmqamqp.StateAccepted{}}, nil)
 	assert.Equal(t, 1, stats.published)

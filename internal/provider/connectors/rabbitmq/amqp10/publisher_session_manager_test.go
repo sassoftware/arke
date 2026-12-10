@@ -719,3 +719,81 @@ func Test_PublishDeadLinkOnSendRecreatesPublisher(t *testing.T) {
 	assert.Nil(t, r2.send(t, pubMsg(pb.Address_QUEUE, "q", "a")))
 	assert.Len(t, second.sentMessages(), 1)
 }
+
+func Test_publishFailureDescription(t *testing.T) {
+	tests := []struct {
+		name   string
+		result *ramqp.PublishResult
+		want   string
+	}{
+		{"accepted", &ramqp.PublishResult{Outcome: &ramqp.StateAccepted{}}, ""},
+		{
+			"rejected with queue and reason",
+			&ramqp.PublishResult{Outcome: &ramqp.StateRejected{Error: &goamqp.Error{
+				Info: map[string]any{"queue": "orders-3", "reason": "maxlen"},
+			}}},
+			`message rejected by broker: queue="orders-3" reason="maxlen"`,
+		},
+		{
+			"rejected falls back to description",
+			&ramqp.PublishResult{Outcome: &ramqp.StateRejected{Error: &goamqp.Error{Description: "full"}}},
+			`message rejected by broker: queue="" reason="full"`,
+		},
+		{
+			"rejected with non-string info",
+			&ramqp.PublishResult{Outcome: &ramqp.StateRejected{Error: &goamqp.Error{
+				Info: map[string]any{"queue": 5, "reason": 7},
+			}}},
+			`message rejected by broker: queue="" reason=""`,
+		},
+		{"rejected without error", &ramqp.PublishResult{Outcome: &ramqp.StateRejected{}}, `message rejected by broker: queue="" reason=""`},
+		{"released", &ramqp.PublishResult{Outcome: &ramqp.StateReleased{}}, "message released by broker"},
+		{"unexpected", &ramqp.PublishResult{Outcome: &ramqp.StateModified{}}, "unexpected publish outcome *encoding.StateModified"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, publishFailureDescription(tt.result))
+		})
+	}
+}
+
+func Test_describeMessageOmitsBodyAndHeaders(t *testing.T) {
+	msg := pubMsg(pb.Address_QUEUE, "q", "rk")
+	msg.Uuid = "u-1"
+	msg.Body = []byte("secret-body")
+	msg.Headers = map[string]string{"auth": "secret-header"}
+
+	got := describeMessage(msg)
+	assert.Contains(t, got, `uuid="u-1"`)
+	assert.Contains(t, got, "address=q/rk")
+	assert.Contains(t, got, "bodyBytes=11")
+	assert.NotContains(t, got, "secret")
+}
+
+func Test_PublishBrokerFailureIsNotReportedToPublisher(t *testing.T) {
+	stub := newPublisherStub(false)
+	stub.publishFn = func(_ context.Context, _ *goamqp.Message, cb ramqp.PublishAsyncCallback) error {
+		go cb(&ramqp.PublishResult{Outcome: &ramqp.StateRejected{Error: &goamqp.Error{
+			Info: map[string]any{"queue": "q1", "reason": "unavailable"},
+		}}}, nil)
+		return nil
+	}
+	bd, _ := newTestPublisherBD(t, stub)
+	r := startPublish(context.Background(), bd)
+
+	for i := 0; i < 5; i++ {
+		assert.Nil(t, r.send(t, pubMsg(pb.Address_QUEUE, "q", "a")))
+	}
+	select {
+	case e := <-r.errs:
+		t.Fatalf("unexpected extra errChan value: %v", e)
+	case e := <-r.done:
+		t.Fatalf("publish returned: %v", e)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	bd.publisherMu.Lock()
+	manager := bd.publisherSessionManager
+	bd.publisherMu.Unlock()
+	assert.False(t, manager.hasRecreate())
+}

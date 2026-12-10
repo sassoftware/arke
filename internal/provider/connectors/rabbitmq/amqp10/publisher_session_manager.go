@@ -12,6 +12,7 @@ import (
 	"time"
 
 	goamqp "github.com/Azure/go-amqp"
+	rabbitmqamqp "github.com/rabbitmq/rabbitmq-amqp-go-client/pkg/rabbitmqamqp"
 	ramqp "github.com/rabbitmq/rabbitmq-amqp-go-client/pkg/rabbitmqamqp"
 	pb "github.com/sassoftware/arke/api"
 	"github.com/sassoftware/arke/i18n"
@@ -55,6 +56,71 @@ type publisherHandle struct {
 	stats      publishStats
 }
 
+// publish serves one provider.Publish call. The server expects exactly one
+// errChan value per message, so every received message ends in one errChan write
+// or in a returned error (which the server forwards itself). Never both.
+func (h *publisherHandle) publish(ctx context.Context, messageChannel <-chan *pb.Message, errChan chan<- *pb.Error) *pb.Error {
+	cycleEnded := &pb.Error{Message: errMsgPublisherClosed, IsFatal: true}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-h.down:
+			return cycleEnded
+		case msg := <-messageChannel:
+			if msg == nil {
+				return nil
+			}
+			amqpMsg, perr := buildPublishMessage(msg)
+			if perr == nil {
+				// The stream ctx only bounds the in-flight slot and the
+				// confirmation wait; the callback never touches errChan.
+				if err := h.publisher.PublishAsync(ctx, amqpMsg, h.resultCallback(msg)); err != nil {
+					if ctx.Err() != nil {
+						return nil
+					}
+					h.manager.reportFailure(h, err)
+					return &pb.Error{Message: err.Error(), IsFatal: true}
+				}
+			}
+			select {
+			case errChan <- perr:
+			case <-ctx.Done():
+				return nil
+			case <-h.down:
+				return cycleEnded
+			}
+		}
+	}
+}
+
+// resultCallback handles the broker outcome of msg after the stream loop has
+// moved on. As in AMQP 0.9.1, broker outcomes are not reported to the
+// publisher: only dead-link errors recreate the publisher, and rejected,
+// released and unexpected outcomes are logged without the body.
+func (h *publisherHandle) resultCallback(msg *pb.Message) rabbitmqamqp.PublishAsyncCallback {
+	clientID := h.stats.clientID()
+	return func(result *rabbitmqamqp.PublishResult, err error) {
+		if err != nil {
+			if !errors.Is(err, context.Canceled) {
+				util.Logger.Warn(i18n.ClientPublishError, err.Error(), clientID)
+				h.manager.reportFailure(h, err)
+			}
+			return
+		}
+		failure := publishFailureDescription(result)
+		if failure == "" {
+			h.stats.recordPublished()
+			util.Logger.Trace(i18n.ClientPublished, clientID)
+			return
+		}
+		// One Warn per rejected or released message can flood the log when a
+		// queue or node is down and thousands of messages are in flight.
+		util.Logger.Warn(i18n.ClientPublishError, fmt.Sprintf("%s (%s)", failure, describeMessage(msg)), clientID)
+	}
+}
+
 // PublisherSessionManager owns the broker's single anonymous publisher on top of
 // the shared SessionManager. It never reads messages: streams send through
 // handles for the current cycle. A cycle is one Running period; it starts in
@@ -63,14 +129,14 @@ type PublisherSessionManager struct {
 	SessionManager
 
 	// mu guards the fields below. It is never held across a blocking call.
-	mu         sync.Mutex
-	publisher  rabbitMQAMQP10PublisherShim
-	active     bool
-	epoch      uint64
-	down       chan struct{}
-	generation uint64
-	changed    chan struct{}
-	stopped    bool
+	mu             sync.Mutex
+	publisher      rabbitMQAMQP10PublisherShim
+	active         bool
+	epoch          uint64
+	down           chan struct{}
+	connGeneration uint64
+	changed        chan struct{}
+	stopped        bool
 
 	// recreate is set by reportFailure when the publisher's link is dead.
 	// failureGeneration is the connection generation of the handle that failed.
@@ -78,7 +144,7 @@ type PublisherSessionManager struct {
 	failureGeneration uint64
 	failureWake       chan struct{}
 
-	publisherN atomic.Uint64
+	pubLinkGeneration atomic.Uint64
 
 	// closeWG tracks background publisher closes so disconnect and tests can wait.
 	closeWG sync.WaitGroup
@@ -134,7 +200,7 @@ func (p *PublisherSessionManager) ensurePublisher() sessionState {
 		return sessionStateStopping
 	}
 
-	linkName := fmt.Sprintf("%s-publisher-%d", p.bd.ClientIdentifier, p.publisherN.Add(1))
+	linkName := fmt.Sprintf("%s-publisher-%d", p.bd.ClientIdentifier, p.pubLinkGeneration.Add(1))
 	opts := &ramqp.PublisherOptions{
 		Id:             linkName,
 		SenderLinkName: linkName,
@@ -268,7 +334,7 @@ func (p *PublisherSessionManager) startCycle() {
 	defer p.mu.Unlock()
 	p.epoch++
 	p.down = make(chan struct{})
-	p.generation = p.connectionGeneration
+	p.connGeneration = p.connectionGeneration
 	p.active = true
 	p.signalChangedLocked()
 }
@@ -342,7 +408,7 @@ func (p *PublisherSessionManager) waitHandle(ctx context.Context) (*publisherHan
 			h := &publisherHandle{
 				publisher:  p.publisher,
 				epoch:      p.epoch,
-				generation: p.generation,
+				generation: p.connGeneration,
 				down:       p.down,
 				manager:    p,
 				stats:      p.bd,
@@ -452,4 +518,52 @@ func buildPublishMessage(msg *pb.Message) (*goamqp.Message, *pb.Error) {
 		return nil, &pb.Error{Message: err.Error()}
 	}
 	return amqpMsg, nil
+}
+
+// describeMessage identifies a message for logs and errors without exposing
+// its body or headers.
+func describeMessage(msg *pb.Message) string {
+	addr := msg.GetAddress()
+	subject := ""
+	if subjects := addr.GetSubjects(); len(subjects) > 0 {
+		subject = subjects[0]
+	}
+	return fmt.Sprintf("address=%s/%s type=%s uuid=%q bodyBytes=%d",
+		addr.GetName(), subject, addr.GetType(), msg.GetUuid(), len(msg.GetBody()))
+}
+
+// publishFailureDescription explains a non-accepted outcome, or returns "" for
+// an accepted one. Rejected outcomes carry the queue and reason from the
+// broker's error info (RabbitMQ 4.3+).
+func publishFailureDescription(result *rabbitmqamqp.PublishResult) string {
+	switch outcome := result.Outcome.(type) {
+	case *rabbitmqamqp.StateAccepted:
+		return ""
+	case *rabbitmqamqp.StateRejected:
+		queue, reason := "", ""
+		if outcome.Error != nil {
+			if v, ok := outcome.Error.Info["queue"].(string); ok {
+				queue = v
+			}
+			if v, ok := outcome.Error.Info["reason"].(string); ok {
+				reason = v
+			}
+			if reason == "" {
+				reason = outcome.Error.Description
+			}
+		}
+		if rejected := result.MessageRejectedError; rejected != nil {
+			if queue == "" {
+				queue = rejected.RejectedBy
+			}
+			if reason == "" {
+				reason = rejected.Reason
+			}
+		}
+		return fmt.Sprintf("message rejected by broker: queue=%q reason=%q", queue, reason)
+	case *rabbitmqamqp.StateReleased:
+		return "message released by broker"
+	default:
+		return fmt.Sprintf("unexpected publish outcome %T", outcome)
+	}
 }
