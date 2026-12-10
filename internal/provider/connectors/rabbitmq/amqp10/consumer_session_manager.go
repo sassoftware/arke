@@ -119,6 +119,8 @@ func (s *ConsumerSessionManager) createConsumer(queueName string) (rabbitMQAMQP1
 				logger.Debugf("SAC state changed for consumerID %s on queue %s: active=%v", consumer.Id(), queue, isActive)
 			}
 		},
+		// RabbitMQ's OnDeliveryRelease option is supported from RabbitMQ 4.3.
+		// Do not backport this consumer configuration to RabbitMQ 4.0–4.2.
 		OnDeliveryRelease: func(deliveryCtx ramqp.IDeliveryContext, message *goamqp.Message) {
 			// RabbitMQ has already released this delivery. Accepting the release
 			// unlocks the AMQP 1.0 consumer, allowing RabbitMQ to redeliver it.
