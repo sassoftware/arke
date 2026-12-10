@@ -14,8 +14,11 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"runtime"
 	"slices"
+	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -233,6 +236,318 @@ func Test_AMQP10ProviderSubscribeRecoversFromBrokerClose(t *testing.T) {
 		5*time.Second, 200*time.Millisecond, "Disconnect left a broker connection open")
 }
 
+func Test_AMQP10ProviderPublish(t *testing.T) {
+	f := newAMQP10SubscribeFixture(t, 30*time.Second)
+	f.waitForQueueBinding()
+	pub := f.startPublishLoop()
+
+	require.True(t, pub.send(f.topicMessage("via-exchange")), "publish to the exchange failed")
+	f.expectMessage("via-exchange", 15*time.Second)
+
+	queueMsg := &pb.Message{
+		Address: &pb.Address{Name: f.source.GetName(), Type: pb.Address_QUEUE, Subjects: []string{"unused"}},
+		Body:    []byte("via-queue"),
+	}
+	require.True(t, pub.send(queueMsg), "publish to the queue failed")
+	f.expectMessage("via-queue", 15*time.Second)
+
+	// A message that fails validation gets one error and the stream keeps working.
+	confirm := f.topicMessage("confirm")
+	confirm.Confirm = true
+	assert.False(t, pub.send(confirm))
+	require.True(t, pub.send(f.topicMessage("after-invalid")))
+	f.expectMessage("after-invalid", 15*time.Second)
+}
+
+func Test_AMQP10ProviderConcurrentPublishers(t *testing.T) {
+	// Ack is not implemented, so total messages must stay under the
+	// subscriber's 256-message credit window.
+	const publishers, perPublisher = 8, 30
+	f := newAMQP10SubscribeFixture(t, 60*time.Second, publishers*perPublisher)
+	f.waitForQueueBinding()
+
+	// Each loop is its own Publish stream on the same provider connection.
+	loops := make([]*publishLoop, publishers)
+	for i := range loops {
+		loops[i] = f.startPublishLoop()
+	}
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var failed []string
+	for id, loop := range loops {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for seq := range perPublisher {
+				payload := fmt.Sprintf("p%d-m%d", id, seq)
+				if !loop.send(f.topicMessage(payload)) {
+					mu.Lock()
+					failed = append(failed, payload)
+					mu.Unlock()
+				}
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	require.Empty(t, failed, "publishes failed")
+
+	// Ack is not implemented, so redeliveries are ignored.
+	lastSeq := make(map[int]int)
+	received := make(map[string]bool)
+	deadline := time.After(30 * time.Second)
+	for len(received) < publishers*perPublisher {
+		select {
+		case msg := <-f.messages:
+			payload := string(msg.GetBody())
+			if received[payload] {
+				continue
+			}
+			var id, seq int
+			_, err := fmt.Sscanf(payload, "p%d-m%d", &id, &seq)
+			require.NoError(t, err, payload)
+			if last, ok := lastSeq[id]; ok {
+				assert.Greater(t, seq, last, "publisher %d messages out of order", id)
+			}
+			lastSeq[id] = seq
+			received[payload] = true
+		case err := <-f.subscribeDone:
+			t.Fatalf("Subscribe returned early with %d messages: %v", len(received), err)
+		case <-deadline:
+			t.Fatalf("received %d of %d messages", len(received), publishers*perPublisher)
+		}
+	}
+}
+
+func Test_AMQP10ProviderPublishRecoversFromBrokerClose(t *testing.T) {
+	f := newAMQP10SubscribeFixture(t, 90*time.Second)
+	f.waitForQueueBinding()
+	pub := f.startPublishLoop()
+	require.True(t, pub.send(f.topicMessage("before-drop")))
+	f.expectMessage("before-drop", 15*time.Second)
+
+	closed := f.closeBrokerConnection()
+
+	// Like a client, retry until the publisher is back; the library waits at
+	// least 5s before its first reconnect attempt.
+	require.Eventually(t, func() bool { return pub.send(f.topicMessage("after-drop")) },
+		60*time.Second, 500*time.Millisecond, "publish did not recover after the broker closed the connection")
+	require.Eventually(t, func() bool {
+		for _, name := range f.brokerConnections() {
+			if !slices.Contains(closed, name) {
+				return true
+			}
+		}
+		return false
+	}, 10*time.Second, 200*time.Millisecond, "client did not reconnect")
+	f.expectMessage("after-drop", 30*time.Second, "before-drop")
+}
+
+// publishStats summarizes one measured phase of the publish performance test.
+type publishStats struct {
+	label     string
+	ops       int
+	elapsed   time.Duration
+	latencies []time.Duration
+	mallocs   uint64
+	bytes     uint64
+}
+
+func (s publishStats) String() string {
+	sort.Slice(s.latencies, func(i, j int) bool { return s.latencies[i] < s.latencies[j] })
+	pct := func(p float64) time.Duration { return s.latencies[int(float64(len(s.latencies)-1)*p)] }
+	return fmt.Sprintf("%-28s %7d ops %9.0f ops/s  p50 %-10v p99 %-10v %7.0f B/op %6.1f allocs/op",
+		s.label, s.ops, float64(s.ops)/s.elapsed.Seconds(), pct(0.5), pct(0.99),
+		float64(s.bytes)/float64(s.ops), float64(s.mallocs)/float64(s.ops))
+}
+
+// measure runs op from workers goroutines, perWorker times each, and records
+// latency and allocation per call. Allocation counts are process-wide, so they
+// include the broker client and the test itself; compare phases, not absolutes.
+func measure(t *testing.T, label string, workers, perWorker int, op func() error) publishStats {
+	t.Helper()
+	latencies := make([][]time.Duration, workers)
+	errs := make(chan error, workers)
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	start := time.Now()
+	var wg sync.WaitGroup
+	for w := range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			latencies[w] = make([]time.Duration, 0, perWorker)
+			for range perWorker {
+				began := time.Now()
+				if err := op(); err != nil {
+					errs <- err
+					return
+				}
+				latencies[w] = append(latencies[w], time.Since(began))
+			}
+		}()
+	}
+	wg.Wait()
+	elapsed := time.Since(start)
+	runtime.ReadMemStats(&after)
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err, label)
+	}
+	stats := publishStats{label: label, elapsed: elapsed, mallocs: after.Mallocs - before.Mallocs, bytes: after.TotalAlloc - before.TotalAlloc}
+	for _, l := range latencies {
+		stats.latencies = append(stats.latencies, l...)
+	}
+	stats.ops = len(stats.latencies)
+	return stats
+}
+
+// Test_AMQP10ProviderPublishPerformance compares the cost of starting a Publish
+// stream, which acquires a publisher handle, with the cost of sending a message
+// on an existing stream. Streams are normally long-lived, so handle acquisition
+// matters only if stream starts are not much slower than the per-message path.
+// It is opt-in because it sends tens of thousands of messages.
+func Test_AMQP10ProviderPublishPerformance(t *testing.T) {
+	if os.Getenv("ARKE_PERF_TESTS") == "" {
+		t.Skip("set ARKE_PERF_TESTS=true to run publish performance measurements")
+	}
+	f := newAMQP10SubscribeFixture(t, 5*time.Minute)
+	f.waitForQueueBinding()
+	const opTimeout = 15 * time.Second
+	const messageCount = 20000
+	// Messages on one long-lived stream: the steady-state per-message cost.
+	var results []publishStats
+	pub := f.startPublishLoop()
+	results = append(results, measure(t, "message on open stream", 1, messageCount, func() error {
+		if !pub.send(f.topicMessage("perf")) {
+			return fmt.Errorf("publish on open stream failed")
+		}
+		return nil
+	}))
+
+	// One message per stream: every call pays for handle acquisition and for
+	// the stream setup and teardown around it.
+	streamOp := func() error {
+		messages := make(chan *pb.Message)
+		errChan := make(chan *pb.Error, 1)
+		done := make(chan *pb.Error, 1)
+		go func() { done <- f.prov.Publish(f.ctx, messages, errChan) }()
+		timeout := time.After(opTimeout)
+		select {
+		case messages <- f.topicMessage("perf"):
+		case <-timeout:
+			return fmt.Errorf("stream did not accept the message")
+		}
+		select {
+		case perr := <-errChan:
+			if perr != nil {
+				return fmt.Errorf("message error: %s", perr.GetMessage())
+			}
+		case <-timeout:
+			return fmt.Errorf("stream did not answer the message")
+		}
+		close(messages)
+		select {
+		case perr := <-done:
+			if perr != nil {
+				return fmt.Errorf("stream error: %s", perr.GetMessage())
+			}
+		case <-timeout:
+			return fmt.Errorf("stream did not end")
+		}
+		return nil
+	}
+	for _, workers := range []int{1, 8, 32, 128} {
+		results = append(results, measure(t, fmt.Sprintf("one-message stream x%d", workers), workers, 100, streamOp))
+	}
+
+	for _, r := range results {
+		t.Log(r.String())
+	}
+}
+
+// publishLoop mimics the server: it calls Publish again after an error return,
+// after WaitForConnect. Returned errors are kept apart from per-message results.
+type publishLoop struct {
+	f        *amqp10SubscribeFixture
+	messages chan *pb.Message
+	results  chan *pb.Error
+}
+
+func (f *amqp10SubscribeFixture) startPublishLoop() *publishLoop {
+	p := &publishLoop{f: f, messages: make(chan *pb.Message), results: make(chan *pb.Error, 1)}
+	// Publish keeps failing once the client is disconnected; stop with the test.
+	ctx, cancel := context.WithCancel(f.ctx)
+	f.t.Cleanup(cancel)
+	go func() {
+		for ctx.Err() == nil {
+			perr := f.prov.Publish(ctx, p.messages, p.results)
+			if perr == nil {
+				return
+			}
+			if ctx.Err() == nil {
+				f.t.Logf("Publish returned: %s", perr.GetMessage())
+			}
+			if !f.prov.WaitForConnect(ctx) {
+				return
+			}
+		}
+	}()
+	return p
+}
+
+// send reports whether the message was published without error. A false result
+// with a closed cycle simply means the caller should retry.
+func (p *publishLoop) send(msg *pb.Message) bool {
+	select {
+	case p.messages <- msg:
+	case <-time.After(5 * time.Second):
+		return false
+	}
+	select {
+	case perr := <-p.results:
+		return perr == nil
+	case <-time.After(5 * time.Second):
+		return false
+	}
+}
+
+func (f *amqp10SubscribeFixture) topicMessage(payload string) *pb.Message {
+	return &pb.Message{
+		Address: &pb.Address{Name: f.exchange, Type: pb.Address_TOPIC, Subjects: f.source.GetAddress().GetSubjects()},
+		Body:    []byte(payload),
+	}
+}
+
+// waitForQueueBinding waits for Subscribe to bind the queue to the exchange.
+func (f *amqp10SubscribeFixture) waitForQueueBinding() {
+	f.t.Helper()
+	routingKey := f.source.GetAddress().GetSubjects()[0]
+	require.Eventually(f.t, func() bool {
+		data, status, err := f.managementRequest(http.MethodGet,
+			"/api/bindings/"+url.PathEscape(f.vhost)+"/e/"+url.PathEscape(f.exchange)+"/q/"+url.PathEscape(amqp.SourceName(f.source)), nil)
+		if err != nil || status != http.StatusOK {
+			return false
+		}
+		var bindings []struct {
+			RoutingKey string `json:"routing_key"`
+		}
+		if json.Unmarshal(data, &bindings) != nil {
+			return false
+		}
+		for _, b := range bindings {
+			if b.RoutingKey == routingKey {
+				return true
+			}
+		}
+		return false
+	}, 15*time.Second, 200*time.Millisecond, "queue binding was never declared")
+}
+
 // amqp10SubscribeFixture connects an AMQP 1.0 client and subscribes it to a new
 // queue. The management API publishes messages and drops the connection.
 type amqp10SubscribeFixture struct {
@@ -250,8 +565,13 @@ type amqp10SubscribeFixture struct {
 	password      string
 }
 
-func newAMQP10SubscribeFixture(t *testing.T, timeout time.Duration) *amqp10SubscribeFixture {
+// messageBuffer optionally sets the capacity of the subscriber message channel.
+func newAMQP10SubscribeFixture(t *testing.T, timeout time.Duration, messageBuffer ...int) *amqp10SubscribeFixture {
 	t.Helper()
+	buffer := 10
+	if len(messageBuffer) > 0 {
+		buffer = messageBuffer[0]
+	}
 	if os.Getenv("ARKE_BROKER_HOSTNAME") == "" {
 		t.Setenv("ARKE_BROKER_HOSTNAME", "localhost")
 	}
@@ -307,7 +627,7 @@ func newAMQP10SubscribeFixture(t *testing.T, timeout time.Duration) *amqp10Subsc
 		exchange:      exchange,
 		vhost:         vhost,
 		source:        source,
-		messages:      make(chan *pb.Message, 10),
+		messages:      make(chan *pb.Message, buffer),
 		subscribeDone: make(chan *pb.Error, 1),
 		endpoint:      endpoint,
 		username:      username,

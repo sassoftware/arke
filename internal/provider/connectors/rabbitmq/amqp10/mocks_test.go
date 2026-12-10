@@ -24,6 +24,15 @@ func (m *rabbitMQAMQP10ConnectionMock) NewConsumer(ctx context.Context, queueNam
 	return info, args.Error(1)
 }
 
+func (m *rabbitMQAMQP10ConnectionMock) NewPublisher(ctx context.Context, destination rabbitmqamqp.ITargetAddress, opts rabbitmqamqp.IPublisherOptions) (rabbitMQAMQP10PublisherShim, error) {
+	args := m.Called(ctx, destination, opts)
+	var p rabbitMQAMQP10PublisherShim
+	if args.Get(0) != nil {
+		p = args.Get(0).(rabbitMQAMQP10PublisherShim)
+	}
+	return p, args.Error(1)
+}
+
 func (m *rabbitMQAMQP10ConnectionMock) DeclareExchange(ctx context.Context, specification rabbitmqamqp.IExchangeSpecification) (*rabbitmqamqp.AmqpExchangeInfo, error) {
 	args := m.Called(ctx, specification)
 	var info *rabbitmqamqp.AmqpExchangeInfo

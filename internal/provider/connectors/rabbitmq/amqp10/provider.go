@@ -225,8 +225,26 @@ func (prov *rabbitMQAMQP10Provider) ClientExists(clientIdentifier string) bool {
 	}
 }
 
-func (prov *rabbitMQAMQP10Provider) Publish(context.Context, <-chan *pb.Message, chan<- *pb.Error) *pb.Error {
-	return nil
+// Publish sends messages from one stream until the stream ends or the shared
+// publisher's cycle does. Returned errors are forwarded to the client by the
+// server, which then calls WaitForConnect and Publish again.
+func (prov *rabbitMQAMQP10Provider) Publish(ctx context.Context, messageChannel <-chan *pb.Message, errChan chan<- *pb.Error) *pb.Error {
+	bd, err := prov.getBrokerDetails(ctx)
+	if err != nil {
+		return &pb.Error{Message: err.Error()}
+	}
+	bd.UpdateLastPubSubEvent()
+	bd.IncrementStreamCount()
+	defer bd.DecrementStreamCount()
+
+	h, err := bd.acquirePublisher(ctx)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		return &pb.Error{Message: err.Error()}
+	}
+	return h.publish(ctx, messageChannel, errChan)
 }
 
 func (prov *rabbitMQAMQP10Provider) PublishOne(context.Context, *pb.Message) *pb.Error {

@@ -32,31 +32,17 @@ type BrokerDetails struct {
 
 	Connection rabbitMQAMQP10ConnectionShim
 
-	// TODO: Issue 199 - do we need to shim the publisher?
-	// 		publisher needs to check connection lifecycle state before doing
-	// 		anything, so probably need a shim.
-	// 		RetryPublisher
-
-	// TODO: Issue 199 - it's not clear that pubChannelCtx/pubChannelCancel will
-	// 		be needed given how connections are managed.
-	// Ctx used by both pubChannels and pubPCChannels
-	// pubChannelCtx context.Context
-
-	// Ctx cancellation function used by both pubChannels and pubPCChannels
-	// pubChannelCancel context.CancelFunc
-
-	// TODO: Issue 199 - consider if blocking pool is the right approach for
-	//		managing publishers.
-	// pubChannels   *util.BlockingPool
-	// pubPCChannels *util.BlockingPool
-
 	// TODO: Issue 216 - Create streamConnectionShim
 	// StreamConnection streamConnectionShim
 
 	stateChannel chan *rabbitmqamqp.StateChanged
 	// consumerSessionManagers holds *ConsumerSessionManager values by subscriptionKey.
 	consumerSessionManagers *util.ConcurrentMap
-	// Lock order: bd.Lock, then manager locks, then a manager's transitionMu.
+
+	publisherMu             sync.Mutex
+	publisherSessionManager *PublisherSessionManager
+
+	// Lock order: bd.Lock, then publisherMu, then manager locks, then a manager's transitionMu.
 	lifecycleMu sync.Mutex
 	generation  uint64
 
@@ -162,17 +148,94 @@ func (bd *BrokerDetails) subscribe(ctx context.Context, source *pb.Source, mc ch
 
 // notifySessionManagers forwards a connection state change to every session manager.
 func (bd *BrokerDetails) notifySessionManagers(newState sessionState, generation uint64) {
-	if bd.consumerSessionManagers == nil {
-		return
+	if bd.consumerSessionManagers != nil {
+		for _, name := range bd.consumerSessionManagers.GetList() {
+			m, ok := bd.consumerSessionManagers.Get(name)
+			if !ok {
+				continue
+			}
+			if n, ok := m.(sessionNotifier); ok && n != nil {
+				n.notify(newState, generation)
+			}
+		}
 	}
-	for _, name := range bd.consumerSessionManagers.GetList() {
-		m, ok := bd.consumerSessionManagers.Get(name)
-		if !ok {
-			continue
+	if p := bd.currentPublisherSessionManager(); p != nil {
+		p.notify(newState, generation)
+	}
+}
+
+// acquirePublisher returns a handle for the shared publisher, creating and
+// starting the manager on first use. The manager runs on bd.ctx, never the
+// caller's ctx, so one stream ending cannot stop the publisher for the others.
+func (bd *BrokerDetails) acquirePublisher(ctx context.Context) (*publisherHandle, error) {
+	// A manager that stops between get-or-create and the wait gets one retry.
+	var err error
+	for range 2 {
+		var p *PublisherSessionManager
+		if p, err = bd.getOrCreatePublisherSessionManager(); err != nil {
+			return nil, err
 		}
-		if n, ok := m.(sessionNotifier); ok && n != nil {
-			n.notify(newState, generation)
+		var h *publisherHandle
+		if h, err = p.waitHandle(ctx); err == nil {
+			return h, nil
 		}
+		if !errors.Is(err, errPublisherManagerStopped) {
+			return nil, err
+		}
+	}
+	return nil, err
+}
+
+// getOrCreatePublisherSessionManager returns the registered manager or starts a
+// new one, replacing a manager that has already stopped.
+func (bd *BrokerDetails) getOrCreatePublisherSessionManager() (*PublisherSessionManager, error) {
+	bd.Lock()
+	defer bd.Unlock()
+	state := bd.State.Load()
+	if bd.ClientDisconnect.Load() || state == provider.CLOSED || state == provider.DISCONNECTED ||
+		(bd.ctx != nil && bd.ctx.Err() != nil) {
+		return nil, errPublisherUnavailable
+	}
+
+	bd.publisherMu.Lock()
+	defer bd.publisherMu.Unlock()
+	if p := bd.publisherSessionManager; p != nil && !p.isStopped() {
+		return p, nil
+	}
+	p := newPublisherSessionManager(bd)
+	bd.publisherSessionManager = p
+	// running() blocks inside the transition, so it needs its own goroutine.
+	go func() {
+		if err := p.state.transitionState(sessionStateStarting); err != nil {
+			util.Logger.Debugf("publisher session manager ended: %v", err)
+		}
+		p.markStopped()
+	}()
+	return p, nil
+}
+
+func (bd *BrokerDetails) currentPublisherSessionManager() *PublisherSessionManager {
+	bd.publisherMu.Lock()
+	defer bd.publisherMu.Unlock()
+	return bd.publisherSessionManager
+}
+
+// registerPublisherSessionManager records p unless a manager is already registered.
+func (bd *BrokerDetails) registerPublisherSessionManager(p *PublisherSessionManager) {
+	bd.publisherMu.Lock()
+	defer bd.publisherMu.Unlock()
+	if bd.publisherSessionManager == nil {
+		bd.publisherSessionManager = p
+	}
+}
+
+// clearPublisherSessionManager unregisters p only if it is still the registered
+// manager, so a late Stopping cannot remove a newer one.
+func (bd *BrokerDetails) clearPublisherSessionManager(p *PublisherSessionManager) {
+	bd.publisherMu.Lock()
+	defer bd.publisherMu.Unlock()
+	if bd.publisherSessionManager == p {
+		bd.publisherSessionManager = nil
 	}
 }
 
@@ -252,4 +315,20 @@ func (bd *BrokerDetails) getStreamOrQueueStats(source *pb.Source) *pb.SourceStat
 	stats := bd.mgmtClient.SourceStats(vhost, queue)
 	// TODO: Issue 220/221 - Handle stream-specific stats
 	return stats
+}
+
+// publishStats is all a publisherHandle needs from the broker connection.
+type publishStats interface {
+	clientID() string
+	recordPublished()
+}
+
+// clientID returns the identifier of the client that owns this connection.
+func (bd *BrokerDetails) clientID() string {
+	return bd.ClientIdentifier
+}
+
+// recordPublished counts a message the broker accepted.
+func (bd *BrokerDetails) recordPublished() {
+	bd.produced.Add(1)
 }

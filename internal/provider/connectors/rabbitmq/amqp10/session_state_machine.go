@@ -26,6 +26,9 @@ const (
 	sessionStateRecovering
 	sessionStateStopping
 	sessionStateStopped
+
+	sessionNameConsumer  = "consumer"
+	sessionNamePublisher = "publisher"
 )
 
 func (s sessionState) String() string {
@@ -85,7 +88,7 @@ type sessionStateTransitionError struct {
 func (s *sessionStateTransitionError) Error() string {
 	var target string
 	if s.target == "" {
-		target = "publisher"
+		target = sessionNamePublisher
 	} else {
 		target = "queue: " + s.target
 	}

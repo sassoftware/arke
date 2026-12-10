@@ -120,7 +120,7 @@ func (s *ConsumerSessionManager) createConsumer(queueName string) (rabbitMQAMQP1
 			return nil, sessionStateStopping, nil
 		}
 		s.lastRecoveryError = &sessionStateTransitionError{
-			name:             "consumer",
+			name:             sessionNameConsumer,
 			err:              err,
 			msg:              "an error occurred while creating the consumer",
 			target:           queueName,
@@ -130,7 +130,7 @@ func (s *ConsumerSessionManager) createConsumer(queueName string) (rabbitMQAMQP1
 	}
 	if consumer == nil {
 		return nil, sessionStateStopping, &sessionStateTransitionError{
-			name:             "consumer",
+			name:             sessionNameConsumer,
 			err:              errors.New("connection returned a nil consumer"),
 			msg:              "failed to create consumer",
 			target:           queueName,
@@ -197,7 +197,7 @@ func (s *ConsumerSessionManager) recoverFromReceiveError(session *consumerSessio
 		s.resetRecovery()
 	}
 	s.lastRecoveryError = &sessionStateTransitionError{
-		name:             "consumer",
+		name:             sessionNameConsumer,
 		err:              err,
 		msg:              "an error occurred while receiving a message",
 		target:           session.queueName,
@@ -277,7 +277,7 @@ func (s *ConsumerSessionManager) cleanupActiveDeliveries() {
 
 func (s *ConsumerSessionManager) recovering() (sessionState, *sessionStateTransitionError) {
 	s.releaseSession()
-	return s.waitForReconnect("consumer", amqp.SourceName(s.source))
+	return s.waitForReconnect(sessionNameConsumer, amqp.SourceName(s.source))
 }
 
 func (s *ConsumerSessionManager) stopping() (sessionState, *sessionStateTransitionError) {

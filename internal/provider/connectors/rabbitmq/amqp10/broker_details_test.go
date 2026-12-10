@@ -389,3 +389,21 @@ func Test_BrokerDetails_notifySessionManagers(t *testing.T) {
 	assert.Equal(t, sessionStateStopping, firstEvent)
 	assert.Equal(t, sessionStateStopping, secondEvent)
 }
+
+type fakePublishStats struct{ published int }
+
+func (f *fakePublishStats) clientID() string { return "fake-client" }
+func (f *fakePublishStats) recordPublished() { f.published++ }
+
+func Test_publisherHandle_resultCallbackCountsOnlyAccepted(t *testing.T) {
+	stats := &fakePublishStats{}
+	h := &publisherHandle{stats: stats}
+	callback := h.resultCallback(&pb.Message{})
+
+	callback(&rabbitmqamqp.PublishResult{Outcome: &rabbitmqamqp.StateAccepted{}}, nil)
+	assert.Equal(t, 1, stats.published)
+
+	callback(&rabbitmqamqp.PublishResult{Outcome: &rabbitmqamqp.StateReleased{}}, nil)
+	callback(&rabbitmqamqp.PublishResult{Outcome: &rabbitmqamqp.StateRejected{}}, nil)
+	assert.Equal(t, 1, stats.published)
+}
