@@ -105,6 +105,20 @@ func newStatsTestBrokerDetails(clientIdentifier string, activeMessages, streams,
 	return bd
 }
 
+func newAckTestProvider(t *testing.T) (*rabbitMQAMQP10Provider, context.Context, *BrokerDetails) {
+	t.Helper()
+	ctx, clientIdentifier := newTestProviderContext(t, "ack-test")
+	prov := newTestRabbitMQAMQP10Provider()
+	bd := &BrokerDetails{
+		CommonBrokerDetails: amqp.CommonBrokerDetails{
+			ClientIdentifier: clientIdentifier,
+			ActiveMessages:   util.NewConcurrentMap(),
+		},
+	}
+	prov.connections.Add(clientIdentifier, bd)
+	return prov, ctx, bd
+}
+
 func Test_NewAMQP10Provider(t *testing.T) {
 	t.Run("initializes provider", func(t *testing.T) {
 		t.Setenv(provider.TrustedCerts, "")
@@ -588,9 +602,6 @@ func Test_amqp10provider_StubbedMethods(t *testing.T) {
 	assert.Nil(t, prov.PublishOne(context.Background(), nil))
 
 	// TODO: Issue ... - delete
-	assert.Nil(t, prov.Ack(context.Background(), ""))
-
-	// TODO: Issue ... - delete
 	assert.Nil(t, prov.Nack(context.Background(), ""))
 
 	// TODO: Issue 195 - delete
@@ -601,6 +612,64 @@ func Test_amqp10provider_StubbedMethods(t *testing.T) {
 
 	// TODO: Issue 193 - delete
 	assert.NotNil(t, prov.SourceStats(context.Background(), nil))
+}
+
+func Test_amqp10provider_Ack(t *testing.T) {
+	prov, ctx, bd := newAckTestProvider(t)
+	deliveryCtx := &subscriptionDeliveryStub{}
+	subscription := &ConsumerSessionManager{SessionManager: SessionManager{bd: bd}}
+	active := &activeDelivery{subscription: subscription, delivery: deliveryCtx}
+	bd.ActiveMessages.Add("message-id", active)
+
+	err := prov.Ack(ctx, "message-id")
+
+	require.Nil(t, err)
+	assert.Same(t, ctx, deliveryCtx.acceptedContext)
+	assert.Equal(t, 1, deliveryCtx.acceptCalls)
+	_, exists := bd.ActiveMessages.Get("message-id")
+	assert.False(t, exists)
+}
+
+func Test_amqp10provider_AckUnknownUUID(t *testing.T) {
+	prov, ctx, bd := newAckTestProvider(t)
+	deliveryCtx := &subscriptionDeliveryStub{}
+	bd.ActiveMessages.Add("other-id", &activeDelivery{subscription: &ConsumerSessionManager{}, delivery: deliveryCtx})
+
+	err := prov.Ack(ctx, "unknown-id")
+
+	require.NotNil(t, err)
+	assert.Contains(t, err.GetMessage(), "unknown-id")
+	assert.Equal(t, 0, deliveryCtx.acceptCalls)
+	assert.Equal(t, 1, bd.ActiveMessages.Length())
+}
+
+func Test_amqp10provider_AckInvalidActiveDelivery(t *testing.T) {
+	prov, ctx, bd := newAckTestProvider(t)
+	bd.ActiveMessages.Add("message-id", struct{}{})
+
+	err := prov.Ack(ctx, "message-id")
+
+	require.NotNil(t, err)
+	assert.Equal(t, "Invalid active delivery for message uuid message-id", err.GetMessage())
+	assert.Equal(t, 1, bd.ActiveMessages.Length())
+}
+
+func Test_amqp10provider_AckSettlementError(t *testing.T) {
+	prov, ctx, bd := newAckTestProvider(t)
+	wantErr := errors.New("accept failed")
+	deliveryCtx := &subscriptionDeliveryStub{accept: func(context.Context) error { return wantErr }}
+	subscription := &ConsumerSessionManager{SessionManager: SessionManager{bd: bd}}
+	active := &activeDelivery{subscription: subscription, delivery: deliveryCtx}
+	bd.ActiveMessages.Add("message-id", active)
+
+	err := prov.Ack(ctx, "message-id")
+
+	require.NotNil(t, err)
+	assert.Equal(t, "Ack failed for message uuid message-id: accept failed", err.GetMessage())
+	assert.Same(t, ctx, deliveryCtx.acceptedContext)
+	assert.Equal(t, 1, deliveryCtx.acceptCalls)
+	_, exists := bd.ActiveMessages.Get("message-id")
+	assert.False(t, exists)
 }
 
 func Test_amqp10provider_Stats(t *testing.T) {

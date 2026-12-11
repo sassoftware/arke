@@ -43,23 +43,46 @@ func (c *subscriptionConsumerStub) Close(context.Context) error {
 }
 
 type subscriptionDeliveryStub struct {
-	message *amqp.Message
+	message                    *amqp.Message
+	accept                     func(context.Context) error
+	acceptedContext            context.Context
+	acceptCalls                int
+	unsupportedSettlementCalls int
 }
 
-func (d *subscriptionDeliveryStub) Message() *amqp.Message                   { return d.message }
-func (*subscriptionDeliveryStub) Accept(context.Context) error               { return nil }
-func (*subscriptionDeliveryStub) Discard(context.Context, *amqp.Error) error { return nil }
-func (*subscriptionDeliveryStub) DiscardWithAnnotations(context.Context, amqp.Annotations) error {
+func (d *subscriptionDeliveryStub) Message() *amqp.Message { return d.message }
+func (d *subscriptionDeliveryStub) Accept(ctx context.Context) error {
+	d.acceptCalls++
+	d.acceptedContext = ctx
+	if d.accept != nil {
+		return d.accept(ctx)
+	}
 	return nil
 }
-func (*subscriptionDeliveryStub) Requeue(context.Context) error { return nil }
-func (*subscriptionDeliveryStub) RequeueWithAnnotations(context.Context, amqp.Annotations) error {
+func (d *subscriptionDeliveryStub) Discard(context.Context, *amqp.Error) error {
+	d.unsupportedSettlementCalls++
 	return nil
 }
-func (*subscriptionDeliveryStub) RequeueWithAnnotationsAndDeliveryFailed(context.Context, amqp.Annotations, bool) error {
+func (d *subscriptionDeliveryStub) DiscardWithAnnotations(context.Context, amqp.Annotations) error {
+	d.unsupportedSettlementCalls++
 	return nil
 }
-func (*subscriptionDeliveryStub) DelayRetry(context.Context, time.Duration, bool) error { return nil }
+func (d *subscriptionDeliveryStub) Requeue(context.Context) error {
+	d.unsupportedSettlementCalls++
+	return nil
+}
+func (d *subscriptionDeliveryStub) RequeueWithAnnotations(context.Context, amqp.Annotations) error {
+	d.unsupportedSettlementCalls++
+	return nil
+}
+func (d *subscriptionDeliveryStub) RequeueWithAnnotationsAndDeliveryFailed(context.Context, amqp.Annotations, bool) error {
+	d.unsupportedSettlementCalls++
+	return nil
+}
+func (d *subscriptionDeliveryStub) DelayRetry(context.Context, time.Duration, bool) error {
+	d.unsupportedSettlementCalls++
+	return nil
+}
 
 type waitForConnectProviderStub struct {
 	provider.Provider
@@ -122,6 +145,229 @@ func Test_SubscriptionReleaseSessionIsIdempotent(t *testing.T) {
 	default:
 		t.Fatal("consumer was not closed")
 	}
+}
+
+func Test_SubscriptionOnDeliveryReleaseAcceptsAndSignalsTimeout(t *testing.T) {
+	log, cleanupLogger := util.GetTestLoggerWithCleanup()
+	defer cleanupLogger()
+
+	ctx := context.Background()
+	consumer := &subscriptionConsumerStub{
+		closeCalled: make(chan struct{}),
+		receive: func(ctx context.Context) (ramqp10.IDeliveryContext, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	}
+	connection := &rabbitMQAMQP10ConnectionMock{}
+	var consumerOptions *ramqp10.ConsumerOptions
+	connection.On("NewConsumer", ctx, testBindingQueueName, mock.Anything).
+		Run(func(args mock.Arguments) {
+			var ok bool
+			consumerOptions, ok = args.Get(2).(*ramqp10.ConsumerOptions)
+			require.True(t, ok)
+		}).Return(consumer, nil).Once()
+	bd := &BrokerDetails{
+		ClientIdentifier: testSubscriptionClient,
+		Connection:       connection,
+		ActiveMessages:   util.NewConcurrentMap(),
+	}
+	subscription := &ConsumerSessionManager{
+		SessionManager: SessionManager{ctx: ctx, bd: bd},
+		source:         newTestQueueSource(),
+	}
+
+	_, deliveryTimeout, state, transitionErr := subscription.createConsumer(testBindingQueueName)
+
+	require.Nil(t, transitionErr)
+	assert.Equal(t, sessionStateNone, state)
+	require.NotNil(t, consumerOptions)
+	require.NotNil(t, consumerOptions.OnDeliveryRelease)
+	subscription.session = subscription.startReceiving(consumer, testBindingQueueName, deliveryTimeout)
+	releaseCtx := &subscriptionDeliveryStub{message: &amqp.Message{}}
+
+	consumerOptions.OnDeliveryRelease(releaseCtx, releaseCtx.Message())
+
+	assert.Equal(t, 1, releaseCtx.acceptCalls)
+	assert.NotNil(t, releaseCtx.acceptedContext)
+	output := string(log.GetOutput())
+	assert.Contains(t, output, "acknowledgement timed out")
+	assert.Contains(t, output, testBindingQueueName)
+	select {
+	case release := <-deliveryTimeout:
+		assert.Same(t, releaseCtx.Message(), release.message)
+		assert.NoError(t, release.err)
+	default:
+		t.Fatal("delivery release event was not queued")
+	}
+	select {
+	case <-consumer.closeCalled:
+		t.Fatal("consumer was closed after accepting the release")
+	default:
+	}
+	subscription.releaseSession()
+	select {
+	case <-consumer.closeCalled:
+	default:
+		t.Fatal("consumer was not closed when releasing the session")
+	}
+	connection.AssertExpectations(t)
+}
+
+func Test_SubscriptionDeliveryTimeoutOnlyRecoversWhenReleaseSettlementFails(t *testing.T) {
+	t.Run("successful release settlement keeps consumer running", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		bd := &BrokerDetails{
+			ClientIdentifier: testSubscriptionClient,
+			ActiveMessages:   util.NewConcurrentMap(),
+		}
+		subscription := &ConsumerSessionManager{
+			SessionManager: SessionManager{ctx: ctx, bd: bd},
+			source:         newTestQueueSource(),
+		}
+		message := &amqp.Message{}
+		delivery := &subscriptionDeliveryStub{message: message}
+		subscription.addActiveDelivery("timed-out-message", &activeDelivery{subscription: subscription, delivery: delivery})
+		otherMessage := &amqp.Message{}
+		otherDelivery := &subscriptionDeliveryStub{message: otherMessage}
+		subscription.addActiveDelivery("other-message", &activeDelivery{subscription: subscription, delivery: otherDelivery})
+		deliveryTimeout := make(chan deliveryReleaseEvent, 1)
+		receiveErrors := make(chan error, 1)
+		session := &consumerSession{
+			startedAt:       time.Now(),
+			incoming:        make(chan ramqp10.IDeliveryContext),
+			receiveErrors:   receiveErrors,
+			deliveryTimeout: deliveryTimeout,
+		}
+		result := make(chan sessionState, 1)
+		go func() {
+			state, _ := subscription.consume(session)
+			result <- state
+		}()
+
+		deliveryTimeout <- deliveryReleaseEvent{message: message}
+		require.Eventually(t, func() bool { return bd.ActiveMessages.Length() == 1 }, time.Second, time.Millisecond)
+		_, otherMessageStillActive := bd.ActiveMessages.Get("other-message")
+		assert.True(t, otherMessageStillActive)
+		receiveErr := errors.New("receiver failed after timeout")
+		receiveErrors <- receiveErr
+		select {
+		case state := <-result:
+			assert.Equal(t, sessionStateRecovering, state)
+		case <-time.After(time.Second):
+			t.Fatal("consumer did not continue running after successful timeout settlement")
+		}
+		require.NotNil(t, subscription.lastRecoveryError)
+		assert.ErrorIs(t, subscription.lastRecoveryError.err, receiveErr)
+		cancel()
+	})
+
+	t.Run("failed release settlement recovers consumer", func(t *testing.T) {
+		ctx := context.Background()
+		bd := &BrokerDetails{
+			ClientIdentifier: testSubscriptionClient,
+			ActiveMessages:   util.NewConcurrentMap(),
+		}
+		subscription := &ConsumerSessionManager{
+			SessionManager: SessionManager{ctx: ctx, bd: bd},
+			source:         newTestQueueSource(),
+		}
+		message := &amqp.Message{}
+		delivery := &subscriptionDeliveryStub{message: message}
+		subscription.addActiveDelivery("timed-out-message", &activeDelivery{subscription: subscription, delivery: delivery})
+		deliveryTimeout := make(chan deliveryReleaseEvent, 1)
+		session := &consumerSession{
+			startedAt:       time.Now(),
+			incoming:        make(chan ramqp10.IDeliveryContext),
+			receiveErrors:   make(chan error),
+			deliveryTimeout: deliveryTimeout,
+		}
+		settlementErr := errors.New("failed to accept timeout release")
+		result := make(chan sessionState, 1)
+		go func() {
+			state, _ := subscription.consume(session)
+			result <- state
+		}()
+
+		deliveryTimeout <- deliveryReleaseEvent{message: message, err: settlementErr}
+		select {
+		case state := <-result:
+			assert.Equal(t, sessionStateRecovering, state)
+		case <-time.After(time.Second):
+			t.Fatal("consumer did not recover after failed timeout settlement")
+		}
+		require.NotNil(t, subscription.lastRecoveryError)
+		assert.ErrorIs(t, subscription.lastRecoveryError.err, settlementErr)
+		assert.Equal(t, 0, bd.ActiveMessages.Length())
+	})
+}
+
+func Test_SubscriptionDeliveryReleasedBeforeRegistrationIsNotForwarded(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	bd := &BrokerDetails{
+		ClientIdentifier: testSubscriptionClient,
+		ActiveMessages:   util.NewConcurrentMap(),
+	}
+	subscription := &ConsumerSessionManager{
+		SessionManager: SessionManager{ctx: ctx, bd: bd},
+		source:         newTestQueueSource(),
+	}
+	releasedMessage := &amqp.Message{Data: [][]byte{[]byte("already released")}}
+	releasedDelivery := &subscriptionDeliveryStub{message: releasedMessage}
+	nextMessage := &amqp.Message{Data: [][]byte{[]byte("next delivery")}}
+	nextDelivery := &subscriptionDeliveryStub{message: nextMessage}
+	deliveryTimeout := make(chan deliveryReleaseEvent, 1)
+	deliveryTimeout <- deliveryReleaseEvent{message: releasedMessage}
+	session := &consumerSession{
+		startedAt:       time.Now(),
+		incoming:        make(chan ramqp10.IDeliveryContext, 2),
+		receiveErrors:   make(chan error, 1),
+		deliveryTimeout: deliveryTimeout,
+	}
+	messageCh := make(chan *pb.Message, 2)
+	subscription.messageCh = messageCh
+	result := make(chan sessionState, 1)
+	go func() {
+		state, _ := subscription.consume(session)
+		result <- state
+	}()
+
+	// Wait until consume has handled the release before making the buffered
+	// delivery available, reproducing the callback/receive-loop ordering race.
+	require.Eventually(t, func() bool {
+		subscription.deliveryIndexMu.Lock()
+		defer subscription.deliveryIndexMu.Unlock()
+		_, pending := subscription.releasedMessages[releasedMessage]
+		return pending
+	}, time.Second, time.Millisecond)
+	session.incoming <- releasedDelivery
+	session.incoming <- nextDelivery
+
+	select {
+	case forwarded := <-messageCh:
+		require.NotNil(t, forwarded)
+		assert.Equal(t, []byte("next delivery"), forwarded.Body)
+		assert.NotEqual(t, []byte("already released"), forwarded.Body)
+		active, ok := bd.ActiveMessages.Get(forwarded.Uuid)
+		require.True(t, ok)
+		require.IsType(t, &activeDelivery{}, active)
+		assert.Same(t, nextDelivery, active.(*activeDelivery).delivery)
+		assert.Equal(t, 1, bd.ActiveMessages.Length())
+	case <-time.After(time.Second):
+		t.Fatal("next delivery was not forwarded after suppressing the released delivery")
+	}
+
+	receiveErr := errors.New("stop after verifying delivery order")
+	session.receiveErrors <- receiveErr
+	select {
+	case state := <-result:
+		assert.Equal(t, sessionStateRecovering, state)
+	case <-time.After(time.Second):
+		t.Fatal("consumer did not stop after the follow-up receive error")
+	}
+	subscription.cleanupActiveDeliveries()
 }
 
 func Test_SubscriptionRecoveringAndStoppingReleaseSession(t *testing.T) {

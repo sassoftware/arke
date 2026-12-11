@@ -23,6 +23,7 @@ import (
 	"github.com/sassoftware/arke/i18n"
 	"github.com/sassoftware/arke/internal/provider"
 	"github.com/sassoftware/arke/internal/provider/connectors/amqp"
+	"github.com/sassoftware/arke/internal/provider/connectors/rabbitmq/stream"
 	"github.com/sassoftware/arke/internal/util"
 )
 
@@ -266,7 +267,35 @@ func (prov *rabbitMQAMQP10Provider) Subscribe(ctx context.Context, source *pb.So
 	return nil
 }
 
-func (prov *rabbitMQAMQP10Provider) Ack(context.Context, string) *pb.Error {
+func (prov *rabbitMQAMQP10Provider) Ack(ctx context.Context, msgid string) *pb.Error {
+	bd, err := prov.getBrokerDetails(ctx)
+	if err != nil {
+		return &pb.Error{Message: err.Error()}
+	}
+
+	value, ok := bd.ActiveMessages.Get(msgid)
+	if !ok {
+		return &pb.Error{Message: fmt.Sprintf("No message with uuid %s", msgid)}
+	}
+	switch delivery := value.(type) {
+	case *activeDelivery:
+		if delivery == nil || delivery.delivery == nil {
+			return &pb.Error{Message: fmt.Sprintf("Invalid active delivery for message uuid %s", msgid)}
+		}
+		if err := delivery.delivery.Accept(ctx); err != nil {
+			util.Logger.Warn(i18n.ClientAckError, err.Error(), bd.ClientIdentifier)
+			deleteTrackedActiveDelivery(bd, msgid, delivery)
+			return &pb.Error{Message: fmt.Sprintf("Ack failed for message uuid %s: %v", msgid, err)}
+		}
+		deleteTrackedActiveDelivery(bd, msgid, delivery)
+	case stream.ActiveMessage:
+		if delivery.Ack == nil {
+			return &pb.Error{Message: fmt.Sprintf("Invalid active delivery for message uuid %s", msgid)}
+		}
+		delivery.Ack()
+	default:
+		return &pb.Error{Message: fmt.Sprintf("Invalid active delivery for message uuid %s", msgid)}
+	}
 	return nil
 }
 
