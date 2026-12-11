@@ -617,7 +617,8 @@ func Test_amqp10provider_StubbedMethods(t *testing.T) {
 func Test_amqp10provider_Ack(t *testing.T) {
 	prov, ctx, bd := newAckTestProvider(t)
 	deliveryCtx := &subscriptionDeliveryStub{}
-	active := &activeDelivery{subscription: &ConsumerSessionManager{}, delivery: deliveryCtx}
+	subscription := &ConsumerSessionManager{SessionManager: SessionManager{bd: bd}}
+	active := &activeDelivery{subscription: subscription, delivery: deliveryCtx}
 	bd.ActiveMessages.Add("message-id", active)
 
 	err := prov.Ack(ctx, "message-id")
@@ -657,13 +658,14 @@ func Test_amqp10provider_AckSettlementError(t *testing.T) {
 	prov, ctx, bd := newAckTestProvider(t)
 	wantErr := errors.New("accept failed")
 	deliveryCtx := &subscriptionDeliveryStub{accept: func(context.Context) error { return wantErr }}
-	active := &activeDelivery{subscription: &ConsumerSessionManager{}, delivery: deliveryCtx}
+	subscription := &ConsumerSessionManager{SessionManager: SessionManager{bd: bd}}
+	active := &activeDelivery{subscription: subscription, delivery: deliveryCtx}
 	bd.ActiveMessages.Add("message-id", active)
 
 	err := prov.Ack(ctx, "message-id")
 
 	require.NotNil(t, err)
-	assert.Equal(t, wantErr.Error(), err.GetMessage())
+	assert.Equal(t, "Ack failed for message uuid message-id: accept failed", err.GetMessage())
 	assert.Same(t, ctx, deliveryCtx.acceptedContext)
 	assert.Equal(t, 1, deliveryCtx.acceptCalls)
 	_, exists := bd.ActiveMessages.Get("message-id")

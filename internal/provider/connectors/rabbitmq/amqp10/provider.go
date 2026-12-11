@@ -284,17 +284,12 @@ func (prov *rabbitMQAMQP10Provider) Ack(ctx context.Context, msgid string) *pb.E
 		}
 		if err := delivery.delivery.Accept(ctx); err != nil {
 			util.Logger.Warn(i18n.ClientAckError, err.Error(), bd.ClientIdentifier)
-			bd.ActiveMessages.DeleteIfEqual(msgid, delivery)
-			return &pb.Error{Message: err.Error()}
+			deleteTrackedActiveDelivery(bd, msgid, delivery)
+			return &pb.Error{Message: fmt.Sprintf("Ack failed for message uuid %s: %v", msgid, err)}
 		}
-		bd.ActiveMessages.DeleteIfEqual(msgid, delivery)
+		deleteTrackedActiveDelivery(bd, msgid, delivery)
 	case stream.ActiveMessage:
 		if delivery.Ack == nil {
-			return &pb.Error{Message: fmt.Sprintf("Invalid active delivery for message uuid %s", msgid)}
-		}
-		delivery.Ack()
-	case *stream.ActiveMessage:
-		if delivery == nil || delivery.Ack == nil {
 			return &pb.Error{Message: fmt.Sprintf("Invalid active delivery for message uuid %s", msgid)}
 		}
 		delivery.Ack()
