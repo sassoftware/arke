@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	azureamqp "github.com/Azure/go-amqp"
 	rabbitmqamqp "github.com/rabbitmq/rabbitmq-amqp-go-client/pkg/rabbitmqamqp"
 	pb "github.com/sassoftware/arke/api"
 	"github.com/sassoftware/arke/internal/provider"
@@ -172,6 +173,74 @@ func Test_amqp10provider_getBrokerDetailsByIdentifier(t *testing.T) {
 
 	t.Run("returns nil for a missing identifier", func(t *testing.T) {
 		assert.Nil(t, prov.getBrokerDetailsByIdentifier("missing"))
+	})
+}
+
+type deadLetterDeliveryContext struct {
+	rabbitmqamqp.IDeliveryContext
+	discardErr   error
+	discardCalls int
+}
+
+func (d *deadLetterDeliveryContext) Discard(context.Context, *azureamqp.Error) error {
+	d.discardCalls++
+	return d.discardErr
+}
+
+func Test_amqp10provider_DeadLetter(t *testing.T) {
+	t.Run("discards active delivery and removes it", func(t *testing.T) {
+		ctx, clientIdentifier := newTestProviderContext(t, "dead-letter")
+		prov := newTestRabbitMQAMQP10Provider()
+		bd := &BrokerDetails{CommonBrokerDetails: amqp.CommonBrokerDetails{ClientIdentifier: clientIdentifier, ActiveMessages: util.NewConcurrentMap()}}
+		delivery := &deadLetterDeliveryContext{}
+		active := &activeDelivery{delivery: delivery}
+		bd.ActiveMessages.Add("message-id", active)
+		prov.connections.Add(clientIdentifier, bd)
+
+		err := prov.DeadLetter(ctx, nil, "message-id")
+
+		assert.Nil(t, err)
+		assert.Equal(t, 1, delivery.discardCalls)
+		_, exists := bd.ActiveMessages.Get("message-id")
+		assert.False(t, exists)
+	})
+
+	t.Run("clears active delivery when discard returns an error", func(t *testing.T) {
+		ctx, clientIdentifier := newTestProviderContext(t, "dead-letter-discard-error")
+		prov := newTestRabbitMQAMQP10Provider()
+		bd := &BrokerDetails{CommonBrokerDetails: amqp.CommonBrokerDetails{ClientIdentifier: clientIdentifier, ActiveMessages: util.NewConcurrentMap()}}
+		delivery := &deadLetterDeliveryContext{discardErr: errors.New("discard failed")}
+		active := &activeDelivery{delivery: delivery}
+		bd.ActiveMessages.Add("message-id", active)
+		prov.connections.Add(clientIdentifier, bd)
+
+		err := prov.DeadLetter(ctx, nil, "message-id")
+
+		assert.Nil(t, err)
+		assert.Equal(t, 1, delivery.discardCalls)
+		_, exists := bd.ActiveMessages.Get("message-id")
+		assert.False(t, exists)
+	})
+
+	t.Run("returns error when message is not active", func(t *testing.T) {
+		ctx, clientIdentifier := newTestProviderContext(t, "dead-letter-missing-message")
+		prov := newTestRabbitMQAMQP10Provider()
+		bd := &BrokerDetails{CommonBrokerDetails: amqp.CommonBrokerDetails{ClientIdentifier: clientIdentifier, ActiveMessages: util.NewConcurrentMap()}}
+		prov.connections.Add(clientIdentifier, bd)
+
+		err := prov.DeadLetter(ctx, nil, "missing-message")
+
+		require.NotNil(t, err)
+		assert.Contains(t, err.GetMessage(), "message not found in active messages")
+	})
+
+	t.Run("returns error when broker details are unavailable", func(t *testing.T) {
+		prov := newTestRabbitMQAMQP10Provider()
+
+		err := prov.DeadLetter(context.Background(), nil, "message-id")
+
+		require.NotNil(t, err)
+		assert.Equal(t, "could not retrieve client-id from context", err.GetMessage())
 	})
 }
 
@@ -595,9 +664,6 @@ func Test_amqp10provider_StubbedMethods(t *testing.T) {
 
 	// TODO: Issue 195 - delete
 	assert.Nil(t, prov.Retry(context.Background(), nil, "", 0))
-
-	// TODO: Issue 196 - delete
-	assert.Nil(t, prov.DeadLetter(context.Background(), nil, ""))
 
 	// TODO: Issue 193 - delete
 	assert.NotNil(t, prov.SourceStats(context.Background(), nil))
