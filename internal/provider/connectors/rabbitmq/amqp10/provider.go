@@ -278,8 +278,23 @@ func (prov *rabbitMQAMQP10Provider) Retry(context.Context, *pb.Source, string, i
 	return nil
 }
 
-func (prov *rabbitMQAMQP10Provider) DeadLetter(context.Context, *pb.Source, string) *pb.Error {
-	return nil
+func (prov *rabbitMQAMQP10Provider) DeadLetter(ctx context.Context, _ *pb.Source, msgid string) *pb.Error {
+	bd, err := prov.getBrokerDetails(ctx)
+	if err != nil {
+		return &pb.Error{Message: err.Error()}
+	}
+
+	if value, ok := bd.ActiveMessages.Get(msgid); ok {
+		if delivery, ok := value.(*activeDelivery); ok && delivery != nil && delivery.delivery != nil {
+			util.Logger.Debugf("DeadLetter message with id [%s].", msgid)
+			_ = delivery.delivery.Discard(ctx, nil)
+			bd.ActiveMessages.DeleteIfEqual(msgid, delivery)
+			return nil
+		}
+	}
+
+	util.Logger.Debugf("DeadLetter message with id [%s] failed, message not found in active messages.", msgid)
+	return &pb.Error{Message: fmt.Sprintf("DeadLetter message with id [%s] failed, message not found in active messages.", msgid)}
 }
 
 func (prov *rabbitMQAMQP10Provider) Disconnect(ctx context.Context) {
