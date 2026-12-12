@@ -1622,8 +1622,14 @@ func (prov *amqp091provider) getStreamConnection(bd *BrokerDetails) *pb.Error {
 		return nil
 	}
 	if bd.brokerIsLavinMQ() {
-		// LavinMQ speaks AMQP 0-9-1 only; it has no RabbitMQ Streams listener.
-		return &pb.Error{Message: fmt.Sprintf("streams are not supported by broker %s", bd.serverProduct)}
+		// LavinMQ has no RabbitMQ Streams listener, but its stream queues
+		// are AMQP-native, so back streams with an AMQP stream connection.
+		conn := NewLavinStreamConnection(bd)
+		if connErr := conn.Connect(); connErr != nil {
+			return &pb.Error{Message: fmt.Sprintf("failed to create stream connection to broker: %s", connErr.Error())}
+		}
+		bd.StreamConnection = conn
+		return nil
 	}
 
 	conn := NewStreamConn(getStreamConnectionString(bd), bd.ClientIdentifier, bd.tlsConfig)

@@ -1,0 +1,613 @@
+// Copyright © 2026, SAS Institute Inc., Cary, NC, USA.  All Rights Reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package amqp091
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"reflect"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unsafe"
+
+	amqp "github.com/rabbitmq/amqp091-go"
+	streamamqp "github.com/rabbitmq/rabbitmq-stream-go-client/pkg/amqp"
+	"github.com/rabbitmq/rabbitmq-stream-go-client/pkg/message"
+	"github.com/rabbitmq/rabbitmq-stream-go-client/pkg/stream"
+	"github.com/sassoftware/arke/internal/util"
+)
+
+// LavinMQ has no RabbitMQ Streams listener, but its stream queues are AMQP
+// native: declare with x-queue-type=stream, consume with an x-stream-offset
+// argument, and each delivery carries its position in an x-stream-offset
+// header. lavinStreamConnection implements the same streamConnectionShim
+// interface as the RabbitMQ Streams client on top of plain AMQP 0-9-1, so
+// the rest of the provider (subscribe/publish/stats) is broker-agnostic.
+//
+// Offsets seen by arke stay 0-based (RabbitMQ Streams numbering); LavinMQ
+// offsets are 1-based, so the shim converts at the boundary. Consumer
+// offsets are kept in a small durable queue per (stream, consumer) pair
+// rather than using LavinMQ automatic offset tracking, whose
+// stores-the-last-delivered semantics would skip unacked messages.
+
+const lavinDedupHeaderName = "x-arke-dedup-id"
+
+// lavinStreamOffsetArg is the AMQP consume argument and delivery header
+// LavinMQ uses for stream queue offsets.
+const lavinStreamOffsetArg = "x-stream-offset"
+
+// Matches the RabbitMQ stream client's error text; tests assert on it.
+var errOffsetNotFound = errors.New("Offset not found") //nolint:staticcheck // error text must match RabbitMQ stream client
+
+type lavinStreamConnection struct {
+	connStr          string
+	tlsCfg           *tls.Config
+	clientIdentifier string
+
+	mu         sync.Mutex
+	conn       *amqp.Connection
+	closed     bool
+	publishers map[string][]*lavinStreamPublisher
+
+	offsetMu  sync.Mutex
+	offsetCh  *amqp.Channel
+	offsetMax map[string]int64
+}
+
+type lavinStreamPublisher struct {
+	streamName    string
+	publisherName string
+	ch            *amqp.Channel
+	pcChan        chan streamMessageResponseShim
+}
+
+type lavinStreamConsumer struct {
+	ch  *amqp.Channel
+	tag string
+}
+
+type lavinStreamStatus struct {
+	confirmed    bool
+	publishingID int64
+	err          error
+	msg          message.StreamMessage
+}
+
+// NewLavinStreamConnection creates a stream connection backed by AMQP
+// stream queues on a LavinMQ broker.
+func NewLavinStreamConnection(bd *BrokerDetails) streamConnectionShim {
+	cf := bd.connectionConfig
+	scheme := "amqp"
+	if bd.tlsEnabled {
+		scheme = "amqps"
+	}
+	tenant := cf.GetTenant()
+	if tenant == "" {
+		tenant = "/"
+	}
+	connStr := fmt.Sprintf("%s://%s:%s@%s:%d/%s", scheme,
+		cf.GetCredentials().GetUsername(), cf.GetCredentials().GetPassword(),
+		cf.GetHost(), cf.GetPort(), tenant)
+	return &lavinStreamConnection{
+		connStr:          connStr,
+		tlsCfg:           bd.tlsConfig,
+		clientIdentifier: bd.ClientIdentifier,
+		publishers:       make(map[string][]*lavinStreamPublisher),
+	}
+}
+
+func (c *lavinStreamConnection) Connect() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.conn != nil {
+		return nil
+	}
+	conn, err := amqp.DialConfig(c.connStr, amqpConfig(c.clientIdentifier, c.tlsCfg))
+	if err != nil {
+		return err
+	}
+	c.conn = conn
+	return nil
+}
+
+func (c *lavinStreamConnection) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.closed = true
+	for key, pool := range c.publishers {
+		for _, pub := range pool {
+			_ = pub.ch.Close()
+		}
+		c.publishers[key] = nil
+	}
+	if c.offsetCh != nil {
+		_ = c.offsetCh.Close()
+		c.offsetCh = nil
+	}
+	if c.conn == nil {
+		return nil
+	}
+	return c.conn.Close()
+}
+
+func (c *lavinStreamConnection) IsClosed() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.closed || c.conn == nil || c.conn.IsClosed()
+}
+
+func (c *lavinStreamConnection) channel() (*amqp.Channel, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || c.conn == nil {
+		return nil, errors.New(errMsgConnectionClosed)
+	}
+	return c.conn.Channel()
+}
+
+func (c *lavinStreamConnection) DeclareStream(streamName string, ttl int64) error {
+	ch, err := c.channel()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = ch.Close() }()
+
+	args := amqp.Table{"x-queue-type": "stream"}
+	if ttl > 0 {
+		args["x-max-age"] = fmt.Sprintf("%ds", ttl)
+	}
+	_, err = ch.QueueDeclare(streamName, true, false, false, false, args)
+	return err
+}
+
+func (c *lavinStreamConnection) GetPublisher(streamName string, publisherName string, confirm bool) streamPublisherShim {
+	key := genPublisherKey(streamName, publisherName, confirm)
+
+	c.mu.Lock()
+	if pool := c.publishers[key]; len(pool) > 0 {
+		pub := pool[len(pool)-1]
+		c.publishers[key] = pool[:len(pool)-1]
+		c.mu.Unlock()
+		return pub
+	}
+	c.mu.Unlock()
+
+	// Like the RabbitMQ Streams producer, refuse to publish to a stream
+	// that does not exist.
+	ch, err := c.channel()
+	if err != nil {
+		util.Logger.Debugf("Error creating publisher : %v\n", err)
+		return nil
+	}
+	defer func() { _ = ch.Close() }()
+	if _, err := ch.QueueDeclarePassive(streamName, false, false, false, false, nil); err != nil {
+		util.Logger.Debugf("Error creating publisher : %v\n", err)
+		return nil
+	}
+
+	pubCh, err := c.channel()
+	if err != nil {
+		util.Logger.Debugf("Error creating publisher : %v\n", err)
+		return nil
+	}
+	var pcChan chan streamMessageResponseShim
+	if confirm {
+		if err := pubCh.Confirm(false); err != nil {
+			_ = pubCh.Close()
+			util.Logger.Debugf("Error creating publisher : %v\n", err)
+			return nil
+		}
+		pcChan = make(chan streamMessageResponseShim, 1)
+	}
+
+	pub := &lavinStreamPublisher{streamName: streamName, publisherName: publisherName, ch: pubCh, pcChan: pcChan}
+
+	c.mu.Lock()
+	c.publishers[key] = append(c.publishers[key], pub)
+	c.mu.Unlock()
+	return pub
+}
+
+func (c *lavinStreamConnection) PutPublisher(confirm bool, publisher streamPublisherShim) {
+	pub, ok := publisher.(*lavinStreamPublisher)
+	if !ok {
+		return
+	}
+	key := genPublisherKey(pub.streamName, pub.publisherName, confirm)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.publishers[key]) >= maxPoolProducers {
+		_ = pub.ch.Close()
+		return
+	}
+	c.publishers[key] = append(c.publishers[key], pub)
+}
+
+func (p *lavinStreamPublisher) Publish(msg streamMessage) error {
+	compressedMsg, err := compressMessage(msg)
+	if err == nil {
+		msg = compressedMsg
+	} else {
+		util.Logger.Debugf("Compression failed, sending uncompressed message: %v", err)
+	}
+
+	headers := make(amqp.Table, len(msg.Headers)+1)
+	for name, value := range msg.Headers {
+		headers[name] = value
+	}
+	// LavinMQ stream queues ignore its own deduplication arguments, so
+	// carry the (publisher, publishing id) pair for consumer-side filtering.
+	// shortcut: dedup only holds within one consumer's lifetime; upgrade if
+	// LavinMQ dedups stream queues or cross-restart dedup is required.
+	if msg.PublishID > 0 {
+		headers[lavinDedupHeaderName] = fmt.Sprintf("%s:%d", p.publisherName, msg.PublishID)
+	}
+
+	pub := amqp.Publishing{
+		Headers:         headers,
+		Body:            msg.Body,
+		ContentType:     msg.ContentType,
+		ContentEncoding: msg.ContentEncoding,
+		DeliveryMode:    amqp.Persistent,
+		Timestamp:       time.Now(),
+	}
+
+	if p.pcChan == nil {
+		return p.ch.PublishWithContext(context.Background(), "", p.streamName, false, false, pub)
+	}
+
+	dc, err := p.ch.PublishWithDeferredConfirmWithContext(context.Background(), "", p.streamName, false, false, pub)
+	if err != nil {
+		p.pcChan <- lavinStreamStatus{publishingID: msg.PublishID, err: err, msg: toStreamMessage(msg)}
+		return err
+	}
+	if !dc.Wait() {
+		err := errors.New("message nacked by broker")
+		p.pcChan <- lavinStreamStatus{publishingID: msg.PublishID, err: err, msg: toStreamMessage(msg)}
+		return err
+	}
+	p.pcChan <- lavinStreamStatus{confirmed: true, publishingID: msg.PublishID, msg: toStreamMessage(msg)}
+	return nil
+}
+
+func (p *lavinStreamPublisher) GetPCChannel() chan streamMessageResponseShim {
+	return p.pcChan
+}
+
+func (p *lavinStreamPublisher) GetStreamName() string {
+	return p.streamName
+}
+
+func (p *lavinStreamPublisher) GetPublisherName() string {
+	return p.publisherName
+}
+
+func (p *lavinStreamPublisher) Close() error {
+	return p.ch.Close()
+}
+
+func (s lavinStreamStatus) IsConfirmed() bool {
+	return s.confirmed
+}
+
+func (s lavinStreamStatus) GetPublishingId() int64 {
+	return s.publishingID
+}
+
+func (s lavinStreamStatus) GetError() error {
+	return s.err
+}
+
+func (s lavinStreamStatus) GetMessage() message.StreamMessage {
+	return s.msg
+}
+
+func (c *lavinStreamConnection) NewConsumer(streamName string, consumerName string, offset string, handler stream.MessagesHandler, singleActive bool) (streamConsumerShim, error) {
+	// LavinMQ stream queues have no single-active-consumer support; the
+	// consumer name (group) still keys the stored offset.
+	_ = singleActive
+
+	lastOffset, err := c.GetConsumerOffset(streamName, consumerName)
+	if err != nil {
+		lastOffset = -1
+	}
+	args, err := lavinStreamConsumeArgs(offset, lastOffset)
+	if err != nil {
+		return nil, err
+	}
+
+	ch, err := c.channel()
+	if err != nil {
+		return nil, err
+	}
+	msgs, err := ch.Consume(streamName, consumerName, false, false, false, false, args)
+	if err != nil {
+		_ = ch.Close()
+		return nil, err
+	}
+
+	consumer := &lavinStreamConsumer{ch: ch, tag: consumerName}
+	go c.consumeLoop(msgs, handler)
+	return consumer, nil
+}
+
+func (c *lavinStreamConnection) consumeLoop(msgs <-chan amqp.Delivery, handler stream.MessagesHandler) {
+	fake := newLavinStreamConsumer()
+	ctx := stream.ConsumerContext{Consumer: fake}
+	seenDedup := make(map[string]bool)
+	var nextOffset int64
+
+	for delivery := range msgs {
+		offset, ok := deliveryStreamOffset(delivery)
+		if !ok {
+			offset = nextOffset
+		}
+		nextOffset = offset + 1
+
+		props := make(map[string]any, len(delivery.Headers)+1)
+		for name, value := range delivery.Headers {
+			if name == lavinStreamOffsetArg {
+				continue
+			}
+			props[name] = headerValueToString(value)
+		}
+		if !delivery.Timestamp.IsZero() {
+			props[rabbitReceivedTimeHeaderName] = strconv.FormatInt(delivery.Timestamp.UnixMilli(), 10)
+		}
+		if dedupID, isDedup := props[lavinDedupHeaderName].(string); isDedup {
+			delete(props, lavinDedupHeaderName)
+			if seenDedup[dedupID] {
+				_ = delivery.Ack(false)
+				continue
+			}
+			seenDedup[dedupID] = true
+		}
+
+		setStreamConsumerOffset(fake, offset)
+		msg := &streamamqp.Message{
+			Data:                  [][]byte{delivery.Body},
+			ApplicationProperties: props,
+			Properties: &streamamqp.MessageProperties{
+				ContentType:     delivery.ContentType,
+				ContentEncoding: delivery.ContentEncoding,
+			},
+		}
+		handler(ctx, msg)
+		// The arke-level ack (which stores the offset) happens later via
+		// streamSubscribe; acking the delivery here only clears it broker
+		// side. Redelivery is driven by the stored offset on reconnect.
+		_ = delivery.Ack(false)
+	}
+}
+
+func (s *lavinStreamConsumer) Close() error {
+	_ = s.ch.Cancel(s.tag, false)
+	return s.ch.Close()
+}
+
+// lavinStreamConsumeArgs maps an arke stream offset (0-based, RabbitMQ
+// Streams numbering) to LavinMQ's x-stream-offset consume argument
+// (1-based). shortcut: LavinMQ "last" starts at the last chunk, not the
+// last message; upgrade if a test needs exact last-message semantics.
+func lavinStreamConsumeArgs(offset string, lastOffset int64) (amqp.Table, error) {
+	switch strings.ToLower(offset) {
+	case streamOffsetFirst:
+		return amqp.Table{lavinStreamOffsetArg: streamOffsetFirst}, nil
+	case streamOffsetContinue:
+		return amqp.Table{lavinStreamOffsetArg: lastOffset + 2}, nil
+	case streamOffsetLast:
+		return amqp.Table{lavinStreamOffsetArg: streamOffsetLast}, nil
+	case streamOffsetNext, "":
+		return amqp.Table{lavinStreamOffsetArg: streamOffsetNext}, nil
+	}
+	n, err := strconv.ParseInt(offset, 10, 64)
+	if err != nil {
+		return nil, fmt.Errorf("invalid offset: %s", offset)
+	}
+	return amqp.Table{lavinStreamOffsetArg: n + 1}, nil
+}
+
+func deliveryStreamOffset(delivery amqp.Delivery) (int64, bool) {
+	switch v := delivery.Headers[lavinStreamOffsetArg].(type) {
+	case int64:
+		return v - 1, true
+	case int32:
+		return int64(v) - 1, true
+	case int:
+		return int64(v) - 1, true
+	case float64:
+		return int64(v) - 1, true
+	case string:
+		n, err := strconv.ParseInt(v, 10, 64)
+		return n - 1, err == nil
+	}
+	return 0, false
+}
+
+func headerValueToString(value any) string {
+	switch v := value.(type) {
+	case string:
+		return v
+	case []byte:
+		return string(v)
+	default:
+		return fmt.Sprint(v)
+	}
+}
+
+// newLavinStreamConsumer creates a stream.Consumer stand-in carrying
+// per-message offsets for the shared stream handler. The stream client
+// only constructs Consumer values attached to a live connection and
+// keeps its fields unexported, so initialize what the getters touch.
+func newLavinStreamConsumer() *stream.Consumer {
+	consumer := &stream.Consumer{}
+	field := reflect.ValueOf(consumer).Elem().FieldByName("mutex")
+	if field.IsValid() {
+		reflect.NewAt(field.Type(), unsafe.Pointer(field.UnsafeAddr())).Elem().Set(reflect.ValueOf(&sync.RWMutex{}))
+	}
+	return consumer
+}
+
+// setStreamConsumerOffset sets the current offset on a stream.Consumer.
+// The stream client exposes no setter, and its offset field is unexported,
+// so poke it directly; the getters arke uses (GetOffset) only read it.
+func setStreamConsumerOffset(consumer *stream.Consumer, offset int64) {
+	field := reflect.ValueOf(consumer).Elem().FieldByName("currentOffset")
+	if !field.IsValid() {
+		return
+	}
+	reflect.NewAt(field.Type(), unsafe.Pointer(field.UnsafeAddr())).Elem().SetInt(offset)
+}
+
+const lavinOffsetQueuePrefix = "arke.streamoffsets."
+
+func lavinOffsetQueueName(streamName string, consumerName string) string {
+	name := lavinOffsetQueuePrefix + sanitizeOffsetName(streamName) + "." + sanitizeOffsetName(consumerName)
+	if len(name) > 255 {
+		sum := sha256.Sum256([]byte(streamName + "\x00" + consumerName))
+		name = fmt.Sprintf("%s%x", lavinOffsetQueuePrefix, sum)
+	}
+	return name
+}
+
+func sanitizeOffsetName(name string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '.', r == '_', r == '-':
+			return r
+		default:
+			return '_'
+		}
+	}, name)
+}
+
+func (c *lavinStreamConnection) offsetChannel() (*amqp.Channel, error) {
+	c.offsetMu.Lock()
+	defer c.offsetMu.Unlock()
+	if c.offsetCh != nil && !c.offsetCh.IsClosed() {
+		return c.offsetCh, nil
+	}
+	ch, err := c.channel()
+	if err != nil {
+		return nil, err
+	}
+	if err := ch.Confirm(false); err != nil {
+		_ = ch.Close()
+		return nil, err
+	}
+	c.offsetCh = ch
+	return ch, nil
+}
+
+func (c *lavinStreamConnection) dropOffsetChannel() {
+	c.offsetMu.Lock()
+	defer c.offsetMu.Unlock()
+	if c.offsetCh != nil {
+		_ = c.offsetCh.Close()
+		c.offsetCh = nil
+	}
+}
+
+func (c *lavinStreamConnection) StoreOffset(streamName string, consumerName string, offset int64) error {
+	util.Logger.Tracef("StoreOffset (%s)(%s)(%d)", consumerName, streamName, offset)
+	ch, err := c.offsetChannel()
+	if err != nil {
+		return err
+	}
+
+	c.offsetMu.Lock()
+	defer c.offsetMu.Unlock()
+
+	queue := lavinOffsetQueueName(streamName, consumerName)
+	// Acks are processed concurrently; a stale store must not overwrite a
+	// newer offset. RabbitMQ Streams records offsets in arrival order.
+	if maxSeen, ok := c.offsetMax[queue]; ok && offset < maxSeen {
+		return nil
+	}
+	if _, err := ch.QueueDeclare(queue, true, false, false, false, nil); err != nil {
+		return err
+	}
+	if _, err := ch.QueuePurge(queue, false); err != nil {
+		return err
+	}
+	dc, err := ch.PublishWithDeferredConfirmWithContext(context.Background(), "", queue, false, false,
+		amqp.Publishing{Body: []byte(strconv.FormatInt(offset, 10)), DeliveryMode: amqp.Persistent})
+	if err != nil {
+		return err
+	}
+	if !dc.Wait() {
+		return errors.New("offset store publish not confirmed")
+	}
+	if c.offsetMax == nil {
+		c.offsetMax = make(map[string]int64)
+	}
+	c.offsetMax[queue] = offset
+	return nil
+}
+
+func (c *lavinStreamConnection) GetConsumerOffset(streamName string, consumerName string) (int64, error) {
+	ch, err := c.offsetChannel()
+	if err != nil {
+		return 0, err
+	}
+
+	c.offsetMu.Lock()
+	defer c.offsetMu.Unlock()
+
+	queue := lavinOffsetQueueName(streamName, consumerName)
+	if _, err := ch.QueueDeclare(queue, true, false, false, false, nil); err != nil {
+		return 0, err
+	}
+	delivery, ok, err := ch.Get(queue, true)
+	if err != nil {
+		return 0, err
+	}
+	if !ok {
+		return 0, errOffsetNotFound
+	}
+	offset, err := strconv.ParseInt(string(delivery.Body), 10, 64)
+	if err != nil {
+		go c.dropOffsetChannel()
+		return 0, errOffsetNotFound
+	}
+	if c.offsetMax == nil {
+		c.offsetMax = make(map[string]int64)
+	}
+	if maxSeen, ok := c.offsetMax[queue]; !ok || offset > maxSeen {
+		c.offsetMax[queue] = offset
+	}
+	// basic.get removed the only message; put it back for the next reader.
+	dc, err := ch.PublishWithDeferredConfirmWithContext(context.Background(), "", queue, false, false,
+		amqp.Publishing{Body: delivery.Body, DeliveryMode: amqp.Persistent})
+	if err != nil {
+		return offset, nil
+	}
+	_ = dc.Wait()
+	return offset, nil
+}
+
+func (c *lavinStreamConnection) GetStreamOffset(streamName string) (int64, error) {
+	util.Logger.Debugf("GetStreamOffset (%s)", streamName)
+	ch, err := c.channel()
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = ch.Close() }()
+
+	q, err := ch.QueueDeclarePassive(streamName, false, false, false, false, nil)
+	if err != nil {
+		return 0, err
+	}
+	// shortcut: message count only equals the last offset while nothing
+	// has been dropped from the head by retention; upgrade if needed.
+	if q.Messages == 0 {
+		return 0, errOffsetNotFound
+	}
+	return int64(q.Messages) - 1, nil
+}
