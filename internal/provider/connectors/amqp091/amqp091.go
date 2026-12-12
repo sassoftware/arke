@@ -120,7 +120,10 @@ type BrokerDetails struct {
 	lastPubSubEvent  time.Time
 	tlsConfig        *tls.Config
 	tlsEnabled       bool
-	shutdownChan     chan bool
+	// serverProduct is the broker product name from the AMQP handshake
+	// (for example "RabbitMQ" or "LavinMQ"); empty means unknown.
+	serverProduct string
+	shutdownChan  chan bool
 	// watcherWG tracks the connectionWatcher goroutine so callers (notably
 	// tests) can wait for it to exit after a Disconnect, rather than letting
 	// it outlive the connection.
@@ -632,6 +635,13 @@ func sourceTypeToAmqpType(source *pb.Source) (string, error) {
 func (bd *BrokerDetails) exchangeKnown(name string) bool {
 	_, ok := bd.knownExchanges.Get(name)
 	return ok
+}
+
+// brokerIsLavinMQ reports whether the connected broker is LavinMQ, as
+// reported by the AMQP handshake. Unknown brokers (and test doubles that
+// do not report a product) are treated as RabbitMQ.
+func (bd *BrokerDetails) brokerIsLavinMQ() bool {
+	return strings.EqualFold(bd.serverProduct, "LavinMQ")
 }
 
 func (bd *BrokerDetails) queueKnown(name string) bool {
@@ -1207,6 +1217,7 @@ func (prov *amqp091provider) queueSubscribe(ctx context.Context, bd *BrokerDetai
 			if msg.ContentEncoding != "" {
 				headers["Content-Encoding"] = msg.ContentEncoding
 			}
+			bd.addReceivedTimestampHeader(headers)
 			message := &pb.Message{Uuid: messageUUID, Body: msg.Body, Headers: headers, Address: source.GetAddress()}
 
 			_, span := tracing.SpanFromHeaders(ctx, message.GetHeaders(), source.GetAddress().GetName()+" received from broker", trace.SpanKindInternal)
@@ -1610,6 +1621,10 @@ func (prov *amqp091provider) getStreamConnection(bd *BrokerDetails) *pb.Error {
 	if bd.StreamConnection != nil {
 		return nil
 	}
+	if bd.brokerIsLavinMQ() {
+		// LavinMQ speaks AMQP 0-9-1 only; it has no RabbitMQ Streams listener.
+		return &pb.Error{Message: fmt.Sprintf("streams are not supported by broker %s", bd.serverProduct)}
+	}
 
 	conn := NewStreamConn(getStreamConnectionString(bd), bd.ClientIdentifier, bd.tlsConfig)
 	if connErr := conn.Connect(); connErr != nil {
@@ -2008,6 +2023,10 @@ func (bd *BrokerDetails) connect() (bool, error) {
 	}
 
 	bd.Connection = conn
+	bd.serverProduct = ""
+	if sp, ok := conn.(interface{ ServerProduct() string }); ok {
+		bd.serverProduct = sp.ServerProduct()
+	}
 	bd.RetryChannel = nil
 	bd.ErrorChannel = make(chan amqp091Error, 1)
 	bd.ErrorChannel = bd.Connection.NotifyClose(bd.ErrorChannel) // this looks unneeded but it aids in unit testing
