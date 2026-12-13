@@ -260,8 +260,10 @@ jobs:
     # RabbitMQ broker from the official Docker image (management,
     # stream and stream_management plugins via a mounted
     # enabled_plugins; plain listeners plus the timestamp interceptor,
-    # mirroring the local runs in
-    # doc/lavinmq-rabbitmq-compatibility.md). The container hostname
+    # mirroring the local runs in doc/lavinmq-rabbitmq-compatibility.md).
+    # The server runs directly as the container user (the image
+    # entrypoint's gosu drop to the rabbitmq user fails on the runner
+    # with an .erlang.cookie eacces). The container hostname
     # is rabbitmq and resolves to 127.0.0.1 on the runner so the
     # RabbitMQ Streams peer lookup succeeds. Bump RABBITMQ_VERSION
     # together with that doc's tested-version matrix.
@@ -290,7 +292,7 @@ jobs:
           stream.listeners.tcp.1 = 5552
           EOF
           echo "127.0.0.1 rabbitmq" | sudo tee -a /etc/hosts >/dev/null
-          docker run -d --name rabbitmq --hostname rabbitmq -p 5672:5672 -p 5552:5552 -p 15672:15672 -v /tmp/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro -v /tmp/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro rabbitmq:${{ env.RABBITMQ_VERSION }}-management
+          docker run -d --name rabbitmq --hostname rabbitmq --entrypoint rabbitmq-server -p 5672:5672 -p 5552:5552 -p 15672:15672 -v /tmp/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro -v /tmp/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro rabbitmq:${{ env.RABBITMQ_VERSION }}-management
           for i in $(seq 1 60); do
             docker exec rabbitmq rabbitmq-diagnostics -q ping >/dev/null 2>&1 && break
             sleep 2
@@ -320,6 +322,6 @@ jobs:
         if: always()
         run: |
           pkill -f '/tmp/arke' || true
-          docker logs --tail 20 rabbitmq || true
+          docker logs rabbitmq 2>&1 | head -50 || true
           docker rm -f rabbitmq || true
           tail -20 /tmp/arke.log || true
