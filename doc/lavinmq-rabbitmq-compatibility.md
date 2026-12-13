@@ -273,9 +273,10 @@ GOFLAGS=-mod=mod go test -count=1 -timeout 12m \
 
 CI on the pull request is green (go-lint, go-test including
 govulncheck, lint-other-files including secret scanning, and
-DCO). CI also runs the LavinMQ stream integration subset above
-as a dedicated job against the release binary, and the amqp091
-package unit tests under `-race`. Unit gates: `go build ./...`,
+DCO). CI also runs the LavinMQ and RabbitMQ stream integration
+subsets above as dedicated jobs (LavinMQ release binary;
+RabbitMQ official Docker image), and the amqp091 package unit
+tests under `-race`. Unit gates: `go build ./...`,
 `go test -race ./...`, and
 `golangci-lint run` with the repo config all pass;
 `govulncheck` is clean under the pinned Go 1.27.5 with
