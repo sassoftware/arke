@@ -171,9 +171,13 @@ AMQP 0-9-1:
   stored offset, written when the client acks. Stream messages
   are never removed by acking on either broker. If the shim's
   AMQP connection closes (broker restart, TCP drop), the next
-  stream call rebuilds the stream connection; publishers and
-  consumers on the old connection are not carried over
-  (RabbitMQ's HA clients reconnect in place instead).
+  stream call rebuilds the stream connection and publishers are
+  recreated on demand. A dead consumer signals closure, the
+  subscription returns a "connection closed" error, and the
+  client re-subscribes; the consumer itself is not reconnected
+  in place (RabbitMQ's HA clients do reconnect in place). An
+  intentional client disconnect still ends the subscription
+  cleanly (EOF) as before.
 - **Consumer groups** map to the consumer name used as the
   offset-queue key, as on RabbitMQ.
 - **Single-active-consumer is not emulated.** The shim accepts
@@ -269,7 +273,10 @@ GOFLAGS=-mod=mod go test -count=1 -timeout 12m \
 
 CI on the pull request is green (go-lint, go-test including
 govulncheck, lint-other-files including secret scanning, and
-DCO). Unit gates: `go build ./...`, `go test -race ./...`, and
+DCO). CI also runs the LavinMQ stream integration subset above
+as a dedicated job against the release binary, and the amqp091
+package unit tests under `-race`. Unit gates: `go build ./...`,
+`go test -race ./...`, and
 `golangci-lint run` with the repo config all pass;
 `govulncheck` is clean under the pinned Go 1.27.5 with
 `golang.org/x/net` v0.64.0.

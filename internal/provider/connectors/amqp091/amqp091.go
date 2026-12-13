@@ -120,9 +120,11 @@ type BrokerDetails struct {
 	lastPubSubEvent  time.Time
 	tlsConfig        *tls.Config
 	tlsEnabled       bool
-	// serverProduct is the broker product name from the AMQP handshake
-	// (for example "RabbitMQ" or "LavinMQ"); empty means unknown.
-	serverProduct string
+	// serverProduct holds the broker product name from the AMQP handshake
+	// (for example "RabbitMQ" or "LavinMQ") as a string; empty means
+	// unknown. It is written on (re)connect and read on message paths,
+	// so it is an atomic.Value rather than a plain string field.
+	serverProduct atomic.Value
 	shutdownChan  chan bool
 	// watcherWG tracks the connectionWatcher goroutine so callers (notably
 	// tests) can wait for it to exit after a Disconnect, rather than letting
@@ -640,8 +642,19 @@ func (bd *BrokerDetails) exchangeKnown(name string) bool {
 // brokerIsLavinMQ reports whether the connected broker is LavinMQ, as
 // reported by the AMQP handshake. Unknown brokers (and test doubles that
 // do not report a product) are treated as RabbitMQ.
+func (bd *BrokerDetails) setServerProduct(product string) {
+	bd.serverProduct.Store(product)
+}
+
+func (bd *BrokerDetails) brokerProduct() string {
+	if v := bd.serverProduct.Load(); v != nil {
+		return v.(string)
+	}
+	return ""
+}
+
 func (bd *BrokerDetails) brokerIsLavinMQ() bool {
-	return strings.EqualFold(bd.serverProduct, "LavinMQ")
+	return strings.EqualFold(bd.brokerProduct(), "LavinMQ")
 }
 
 func (bd *BrokerDetails) queueKnown(name string) bool {
@@ -1390,11 +1403,32 @@ func (prov *amqp091provider) streamSubscribe(ctx context.Context, bd *BrokerDeta
 		atomic.AddInt64(&bd.consumed, 1)
 	}
 
-	consumer, _ := bd.StreamConnection.NewConsumer(source.GetName(), consumerName, offset, handleMessages, source.GetSingleActiveConsumer())
+	consumer, consumerErr := bd.StreamConnection.NewConsumer(source.GetName(), consumerName, offset, handleMessages, source.GetSingleActiveConsumer())
+	if consumerErr != nil {
+		return &pb.Error{Message: consumerErr.Error()}
+	}
 	bd.incrementStreamCount()
 	defer bd.decrementStreamCount()
-	<-ctx.Done()
-	_ = consumer.Close()
+	defer func() { _ = consumer.Close() }()
+	select {
+	case <-ctx.Done():
+	case <-consumer.Closed():
+		if bd.clientDisconnect.Load() {
+			// Intentional client disconnect: the flag is set before the
+			// stream connection is closed, so this closure is expected
+			// teardown, not broker loss. Keep the historical behavior
+			// (return nil when the subscription context ends) so the
+			// client sees a clean EOF.
+			<-ctx.Done()
+		} else {
+			// Consumer died with the broker connection (the LavinMQ shim
+			// has no in-place consumer reconnect); fail the subscription
+			// so the client re-subscribes instead of hanging silently.
+			// RabbitMQ's HA consumer returns a nil Closed channel and
+			// never lands here.
+			return &pb.Error{Message: errMsgConnectionClosed}
+		}
+	}
 	return nil
 }
 
@@ -2037,9 +2071,9 @@ func (bd *BrokerDetails) connect() (bool, error) {
 	}
 
 	bd.Connection = conn
-	bd.serverProduct = ""
+	bd.setServerProduct("")
 	if sp, ok := conn.(interface{ ServerProduct() string }); ok {
-		bd.serverProduct = sp.ServerProduct()
+		bd.setServerProduct(sp.ServerProduct())
 	}
 	bd.RetryChannel = nil
 	bd.ErrorChannel = make(chan amqp091Error, 1)

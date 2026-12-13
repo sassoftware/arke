@@ -40,21 +40,26 @@ func TestServerProductFromProperties(t *testing.T) {
 	assert.Empty(t, serverProductFromProperties(amqp.Table{productKey: 42}))
 }
 
+func brokerWithProduct(product string) *BrokerDetails {
+	bd := &BrokerDetails{}
+	bd.setServerProduct(product)
+	return bd
+}
+
 func TestBrokerIsLavinMQ(t *testing.T) {
-	assert.True(t, (&BrokerDetails{serverProduct: lavinMQProduct}).brokerIsLavinMQ())
-	assert.True(t, (&BrokerDetails{serverProduct: "lavinmq"}).brokerIsLavinMQ())
-	assert.False(t, (&BrokerDetails{serverProduct: rabbitMQProduct}).brokerIsLavinMQ())
+	assert.True(t, brokerWithProduct(lavinMQProduct).brokerIsLavinMQ())
+	assert.True(t, brokerWithProduct("lavinmq").brokerIsLavinMQ())
+	assert.False(t, brokerWithProduct(rabbitMQProduct).brokerIsLavinMQ())
 	assert.False(t, (&BrokerDetails{}).brokerIsLavinMQ())
+	assert.Empty(t, (&BrokerDetails{}).brokerProduct())
 }
 
 func TestGetStreamConnectionLavinMQ(t *testing.T) {
 	prov := &amqp091provider{}
-	bd := &BrokerDetails{
-		serverProduct: lavinMQProduct,
-		connectionConfig: &pb.ConnectionConfiguration{
-			Host: "127.0.0.1", Port: 1,
-			Credentials: &pb.Credentials{Username: guestCredential, Password: guestCredential},
-		},
+	bd := brokerWithProduct(lavinMQProduct)
+	bd.connectionConfig = &pb.ConnectionConfiguration{
+		Host: "127.0.0.1", Port: 1,
+		Credentials: &pb.Credentials{Username: guestCredential, Password: guestCredential},
 	}
 	// LavinMQ gets an AMQP-backed stream connection; dialing an
 	// unreachable broker fails with a connect error, not "not supported".
@@ -100,6 +105,9 @@ func TestLavinOffsetQueueName(t *testing.T) {
 	// name must still map to different queues via the hash suffix.
 	assert.NotEqual(t, lavinOffsetQueueName("a/b", "c"), lavinOffsetQueueName("a:b", "c"))
 	assert.NotEqual(t, lavinOffsetQueueName("a", "b/c"), lavinOffsetQueueName("a", "b:c"))
+	// Dots in either name make the '.' join ambiguous without the hash.
+	assert.NotEqual(t, lavinOffsetQueueName("a.b", "c"), lavinOffsetQueueName("a", "b.c"))
+	assert.True(t, strings.HasPrefix(lavinOffsetQueueName("a.b", "c"), "arke.streamoffsets.a.b.c-"))
 	assert.True(t, strings.HasPrefix(lavinOffsetQueueName("a/b", "c"), "arke.streamoffsets.a_b.c-"))
 	long := strings.Repeat("x", 300)
 	assert.LessOrEqual(t, len(lavinOffsetQueueName(long, long)), 255)
@@ -131,13 +139,11 @@ func TestSetStreamConsumerOffset(t *testing.T) {
 
 func TestGetStreamConnectionLavinMQRebuildsClosedConnection(t *testing.T) {
 	prov := &amqp091provider{}
-	bd := &BrokerDetails{
-		serverProduct:    lavinMQProduct,
-		StreamConnection: &lavinStreamConnection{closed: true},
-		connectionConfig: &pb.ConnectionConfiguration{
-			Host: "127.0.0.1", Port: 1,
-			Credentials: &pb.Credentials{Username: guestCredential, Password: guestCredential},
-		},
+	bd := brokerWithProduct(lavinMQProduct)
+	bd.StreamConnection = &lavinStreamConnection{closed: true}
+	bd.connectionConfig = &pb.ConnectionConfiguration{
+		Host: "127.0.0.1", Port: 1,
+		Credentials: &pb.Credentials{Username: guestCredential, Password: guestCredential},
 	}
 	// A closed LavinMQ stream connection must be rebuilt (dial attempted,
 	// error surfaced, no stale connection kept), not returned as-is.
@@ -180,7 +186,7 @@ func TestConsumeLoopDedupAndOffsetFallback(t *testing.T) {
 		_, leaked := msg.ApplicationProperties[lavinDedupHeaderName]
 		assert.False(t, leaked, "dedup header must be stripped before handler")
 	}
-	conn.consumeLoop(deliveries, handler)
+	conn.consumeLoop(deliveries, handler, &lavinStreamConsumer{done: make(chan struct{})})
 
 	// The duplicate publish is filtered; the headerless delivery falls
 	// back to the next offset after the previous delivery (6 -> 5+1).
@@ -188,8 +194,21 @@ func TestConsumeLoopDedupAndOffsetFallback(t *testing.T) {
 	assert.Equal(t, []int64{4, 6}, offsets)
 }
 
+func TestConsumeLoopSignalsClosedOnChannelEnd(t *testing.T) {
+	conn := &lavinStreamConnection{}
+	consumer := &lavinStreamConsumer{done: make(chan struct{})}
+	deliveries := make(chan amqp.Delivery)
+	close(deliveries)
+	conn.consumeLoop(deliveries, func(stream.ConsumerContext, *streamamqp.Message) {}, consumer)
+	select {
+	case <-consumer.Closed():
+	default:
+		t.Fatal("Closed() not signaled after consume loop ended")
+	}
+}
+
 func TestAddReceivedTimestampHeader(t *testing.T) {
-	lavin := &BrokerDetails{serverProduct: lavinMQProduct}
+	lavin := brokerWithProduct(lavinMQProduct)
 	headers := map[string]string{}
 	lavin.addReceivedTimestampHeader(headers)
 	assert.Contains(t, headers, timeStampInMSHeaderName)
@@ -200,7 +219,7 @@ func TestAddReceivedTimestampHeader(t *testing.T) {
 	assert.Equal(t, "123", headers[timeStampInMSHeaderName])
 
 	// RabbitMQ path is untouched (interceptor owns the header there).
-	rabbit := &BrokerDetails{serverProduct: rabbitMQProduct}
+	rabbit := brokerWithProduct(rabbitMQProduct)
 	rabbitHeaders := map[string]string{}
 	rabbit.addReceivedTimestampHeader(rabbitHeaders)
 	assert.NotContains(t, rabbitHeaders, timeStampInMSHeaderName)

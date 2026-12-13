@@ -144,6 +144,12 @@ func (m *streamConsumerMock) Close() error {
 	return args.Error(0)
 }
 
+// Closed mirrors the RabbitMQ HA consumer: it reconnects internally
+// and never signals closure, so existing expectations are unaffected.
+func (m *streamConsumerMock) Closed() <-chan struct{} {
+	return nil
+}
+
 type streamMessageResponseShimMock struct {
 	confirmed bool
 	msg       message.StreamMessage

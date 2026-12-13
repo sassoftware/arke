@@ -73,8 +73,10 @@ type lavinStreamPublisher struct {
 }
 
 type lavinStreamConsumer struct {
-	ch  *amqp.Channel
-	tag string
+	ch        *amqp.Channel
+	tag       string
+	done      chan struct{}
+	closeOnce sync.Once
 }
 
 type lavinStreamStatus struct {
@@ -217,9 +219,9 @@ func (c *lavinStreamConnection) GetPublisher(streamName string, publisherName st
 
 	pub := &lavinStreamPublisher{streamName: streamName, publisherName: publisherName, ch: pubCh, pcChan: pcChan}
 
-	c.mu.Lock()
-	c.publishers[key] = append(c.publishers[key], pub)
-	c.mu.Unlock()
+	// Not pooled here: the caller owns the publisher until PutPublisher.
+	// Pooling it now too would hand the same publisher (one channel, one
+	// 1-slot pcChan) to two concurrent callers.
 	return pub
 }
 
@@ -332,8 +334,15 @@ func (c *lavinStreamConnection) NewConsumer(streamName string, consumerName stri
 	_ = singleActive
 
 	lastOffset, err := c.GetConsumerOffset(streamName, consumerName)
-	if err != nil {
+	switch {
+	case err == nil:
+	case errors.Is(err, errOffsetNotFound):
 		lastOffset = -1
+	default:
+		// A failed read (closed connection, unconfirmed restore) must not
+		// be mistaken for "never consumed": that would replay the stream
+		// from the beginning for a continue consumer.
+		return nil, err
 	}
 	args, err := lavinStreamConsumeArgs(offset, lastOffset)
 	if err != nil {
@@ -350,12 +359,13 @@ func (c *lavinStreamConnection) NewConsumer(streamName string, consumerName stri
 		return nil, err
 	}
 
-	consumer := &lavinStreamConsumer{ch: ch, tag: consumerName}
-	go c.consumeLoop(msgs, handler)
+	consumer := &lavinStreamConsumer{ch: ch, tag: consumerName, done: make(chan struct{})}
+	go c.consumeLoop(msgs, handler, consumer)
 	return consumer, nil
 }
 
-func (c *lavinStreamConnection) consumeLoop(msgs <-chan amqp.Delivery, handler stream.MessagesHandler) {
+func (c *lavinStreamConnection) consumeLoop(msgs <-chan amqp.Delivery, handler stream.MessagesHandler, consumer *lavinStreamConsumer) {
+	defer consumer.markClosed()
 	fake := newLavinStreamConsumer()
 	ctx := stream.ConsumerContext{Consumer: fake}
 	seenDedup := make(map[string]bool)
@@ -411,8 +421,24 @@ func (c *lavinStreamConnection) consumeLoop(msgs <-chan amqp.Delivery, handler s
 }
 
 func (s *lavinStreamConsumer) Close() error {
+	defer s.markClosed()
 	_ = s.ch.Cancel(s.tag, false)
 	return s.ch.Close()
+}
+
+// Closed is closed when the consume loop ends (broker connection or
+// channel lost), so streamSubscribe can fail the subscription instead
+// of blocking forever on a consumer that will never deliver again.
+func (s *lavinStreamConsumer) Closed() <-chan struct{} {
+	return s.done
+}
+
+func (s *lavinStreamConsumer) markClosed() {
+	s.closeOnce.Do(func() {
+		if s.done != nil {
+			close(s.done)
+		}
+	})
 }
 
 // lavinStreamConsumeArgs maps an arke stream offset (0-based, RabbitMQ
@@ -512,11 +538,14 @@ func lavinOffsetQueueName(streamName string, consumerName string) string {
 	sanitizedStream := sanitizeOffsetName(streamName)
 	sanitizedConsumer := sanitizeOffsetName(consumerName)
 	name := lavinOffsetQueuePrefix + sanitizedStream + "." + sanitizedConsumer
-	if sanitizedStream != streamName || sanitizedConsumer != consumerName {
+	if sanitizedStream != streamName || sanitizedConsumer != consumerName ||
+		strings.Contains(streamName, ".") || strings.Contains(consumerName, ".") {
 		// Sanitization is many-to-one ("a/b" and "a:b" both become
-		// "a_b"); suffix a hash of the originals so distinct streams or
-		// consumer groups never share an offset record. Names that need
-		// no sanitization keep their queue, so existing records stay valid.
+		// "a_b"), and joining with '.' is ambiguous when either side
+		// contains one ("a.b"/"c" vs "a"/"b.c"); suffix a hash of the
+		// originals so distinct streams or consumer groups never share
+		// an offset record. Plain names keep their queue, so existing
+		// records stay valid.
 		sum := sha256.Sum256([]byte(streamName + "\x00" + consumerName))
 		name += fmt.Sprintf("-%x", sum[:4])
 	}
@@ -612,7 +641,11 @@ func (c *lavinStreamConnection) GetConsumerOffset(streamName string, consumerNam
 	if _, err := ch.QueueDeclare(queue, true, false, false, false, lavinOffsetQueueArgs()); err != nil {
 		return 0, err
 	}
-	delivery, ok, err := ch.Get(queue, true)
+	// Read without consuming: hold the delivery unacked, publish the same
+	// value back (max-length 1 drop-head keeps exactly one copy), and ack
+	// only once the replacement is confirmed. A failed restore therefore
+	// leaves the durable record intact instead of silently emptying it.
+	delivery, ok, err := ch.Get(queue, false)
 	if err != nil {
 		return 0, err
 	}
@@ -621,22 +654,26 @@ func (c *lavinStreamConnection) GetConsumerOffset(streamName string, consumerNam
 	}
 	offset, err := strconv.ParseInt(string(delivery.Body), 10, 64)
 	if err != nil {
-		go c.dropOffsetChannel()
+		_ = delivery.Ack(false) // discard the corrupt record
 		return 0, errOffsetNotFound
 	}
+	dc, err := ch.PublishWithDeferredConfirmWithContext(context.Background(), "", queue, false, false,
+		amqp.Publishing{Body: delivery.Body, DeliveryMode: amqp.Persistent})
+	if err != nil {
+		_ = delivery.Reject(true)
+		return 0, err
+	}
+	if !dc.Wait() {
+		_ = delivery.Reject(true)
+		return 0, errors.New("offset restore publish not confirmed")
+	}
+	_ = delivery.Ack(false)
 	if c.offsetMax == nil {
 		c.offsetMax = make(map[string]int64)
 	}
 	if maxSeen, ok := c.offsetMax[queue]; !ok || offset > maxSeen {
 		c.offsetMax[queue] = offset
 	}
-	// basic.get removed the only message; put it back for the next reader.
-	dc, err := ch.PublishWithDeferredConfirmWithContext(context.Background(), "", queue, false, false,
-		amqp.Publishing{Body: delivery.Body, DeliveryMode: amqp.Persistent})
-	if err != nil {
-		return offset, nil
-	}
-	_ = dc.Wait()
 	return offset, nil
 }
 

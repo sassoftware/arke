@@ -62,6 +62,11 @@ type streamPublisher struct {
 
 type streamConsumerShim interface {
 	Close() error
+	// Closed is closed when the consumer terminates without Close being
+	// called (broker connection lost). A nil channel disables that
+	// select arm; RabbitMQ's HA consumer reconnects internally and
+	// never dies silently, so it returns nil.
+	Closed() <-chan struct{}
 }
 
 type streamConsumer struct {
@@ -343,4 +348,8 @@ func (sp streamPublisher) GetPCChannel() chan streamMessageResponseShim {
 
 func (scc *streamConsumer) Close() error {
 	return scc.consumer.Close()
+}
+
+func (scc *streamConsumer) Closed() <-chan struct{} {
+	return nil
 }
