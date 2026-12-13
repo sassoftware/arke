@@ -38,6 +38,11 @@ import (
 
 const lavinDedupHeaderName = "x-arke-dedup-id"
 
+// maxSeenDedupIDs bounds the per-consumer dedup cache so a long-running
+// consumer's memory does not grow with the number of distinct
+// publisher/publishing-id pairs it has seen.
+const maxSeenDedupIDs = 100000
+
 // lavinStreamOffsetArg is the AMQP consume argument and delivery header
 // LavinMQ uses for stream queue offsets.
 const lavinStreamOffsetArg = "x-stream-offset"
@@ -118,22 +123,26 @@ func (c *lavinStreamConnection) Connect() error {
 
 func (c *lavinStreamConnection) Close() error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.closed = true
-	for key, pool := range c.publishers {
+	publishers := c.publishers
+	c.publishers = make(map[string][]*lavinStreamPublisher)
+	conn := c.conn
+	c.conn = nil
+	c.mu.Unlock()
+
+	// offsetCh is guarded by offsetMu, not mu; dropOffsetChannel takes
+	// offsetMu and waits out any in-flight offset store. Taking mu first
+	// and offsetMu second would invert the lock order offsetChannel uses.
+	c.dropOffsetChannel()
+	for _, pool := range publishers {
 		for _, pub := range pool {
 			_ = pub.ch.Close()
 		}
-		c.publishers[key] = nil
 	}
-	if c.offsetCh != nil {
-		_ = c.offsetCh.Close()
-		c.offsetCh = nil
-	}
-	if c.conn == nil {
+	if conn == nil {
 		return nil
 	}
-	return c.conn.Close()
+	return conn.Close()
 }
 
 func (c *lavinStreamConnection) IsClosed() bool {
@@ -219,6 +228,14 @@ func (c *lavinStreamConnection) PutPublisher(confirm bool, publisher streamPubli
 	if !ok {
 		return
 	}
+	// A failed or interrupted publish can leave a status queued in pcChan
+	// (streamPrepareAndSend only drains it on success); drop it so the
+	// next publish on this pooled publisher does not block forever
+	// sending into the full 1-slot channel.
+	select {
+	case <-pub.pcChan:
+	default:
+	}
 	key := genPublisherKey(pub.streamName, pub.publisherName, confirm)
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -243,8 +260,9 @@ func (p *lavinStreamPublisher) Publish(msg streamMessage) error {
 	}
 	// LavinMQ stream queues ignore its own deduplication arguments, so
 	// carry the (publisher, publishing id) pair for consumer-side filtering.
-	// shortcut: dedup only holds within one consumer's lifetime; upgrade if
-	// LavinMQ dedups stream queues or cross-restart dedup is required.
+	// shortcut: dedup only holds within one consumer's lifetime, and only
+	// for the last maxSeenDedupIDs ids; upgrade if LavinMQ dedups stream
+	// queues or cross-restart dedup is required.
 	if msg.PublishID > 0 {
 		headers[lavinDedupHeaderName] = fmt.Sprintf("%s:%d", p.publisherName, msg.PublishID)
 	}
@@ -262,15 +280,15 @@ func (p *lavinStreamPublisher) Publish(msg streamMessage) error {
 		return p.ch.PublishWithContext(context.Background(), "", p.streamName, false, false, pub)
 	}
 
+	// On publish error, return the error without queueing a status:
+	// streamPrepareAndSend already surfaces it, and a queued status
+	// would sit in the 1-slot pcChan when this publisher is pooled.
 	dc, err := p.ch.PublishWithDeferredConfirmWithContext(context.Background(), "", p.streamName, false, false, pub)
 	if err != nil {
-		p.pcChan <- lavinStreamStatus{publishingID: msg.PublishID, err: err, msg: toStreamMessage(msg)}
 		return err
 	}
 	if !dc.Wait() {
-		err := errors.New("message nacked by broker")
-		p.pcChan <- lavinStreamStatus{publishingID: msg.PublishID, err: err, msg: toStreamMessage(msg)}
-		return err
+		return errors.New("message nacked by broker")
 	}
 	p.pcChan <- lavinStreamStatus{confirmed: true, publishingID: msg.PublishID, msg: toStreamMessage(msg)}
 	return nil
@@ -366,6 +384,12 @@ func (c *lavinStreamConnection) consumeLoop(msgs <-chan amqp.Delivery, handler s
 				_ = delivery.Ack(false)
 				continue
 			}
+			if len(seenDedup) >= maxSeenDedupIDs {
+				// shortcut: older ids are forgotten at the bound, so a
+				// duplicate can slip through after a reset; bounded
+				// memory wins over perfect dedup.
+				seenDedup = make(map[string]bool)
+			}
 			seenDedup[dedupID] = true
 		}
 
@@ -448,27 +472,54 @@ func headerValueToString(value any) string {
 func newLavinStreamConsumer() *stream.Consumer {
 	consumer := &stream.Consumer{}
 	field := reflect.ValueOf(consumer).Elem().FieldByName("mutex")
-	if field.IsValid() {
-		reflect.NewAt(field.Type(), unsafe.Pointer(field.UnsafeAddr())).Elem().Set(reflect.ValueOf(&sync.RWMutex{}))
+	if !field.IsValid() {
+		panic("rabbitmq-stream-go-client Consumer.mutex not found: library layout changed, update the LavinMQ stream shim")
 	}
+	reflect.NewAt(field.Type(), unsafe.Pointer(field.UnsafeAddr())).Elem().Set(reflect.ValueOf(&sync.RWMutex{}))
 	return consumer
 }
 
 // setStreamConsumerOffset sets the current offset on a stream.Consumer.
 // The stream client exposes no setter, and its offset field is unexported,
-// so poke it directly; the getters arke uses (GetOffset) only read it.
+// so poke it directly under the same mutex GetOffset locks; the write runs
+// on the consume goroutine while arke reads GetOffset on ack goroutines.
 func setStreamConsumerOffset(consumer *stream.Consumer, offset int64) {
-	field := reflect.ValueOf(consumer).Elem().FieldByName("currentOffset")
+	elem := reflect.ValueOf(consumer).Elem()
+	field := elem.FieldByName("currentOffset")
 	if !field.IsValid() {
-		return
+		panic("rabbitmq-stream-go-client Consumer.currentOffset not found: library layout changed, update the LavinMQ stream shim")
+	}
+	if mutex := elem.FieldByName("mutex"); mutex.IsValid() {
+		mv := reflect.NewAt(mutex.Type(), unsafe.Pointer(mutex.UnsafeAddr())).Elem()
+		if !mv.IsNil() {
+			mv.MethodByName("Lock").Call(nil)
+			defer mv.MethodByName("Unlock").Call(nil)
+		}
 	}
 	reflect.NewAt(field.Type(), unsafe.Pointer(field.UnsafeAddr())).Elem().SetInt(offset)
 }
 
 const lavinOffsetQueuePrefix = "arke.streamoffsets."
 
+// lavinOffsetQueueArgs makes each offset queue hold exactly one message:
+// publishing a new offset drop-head replaces the old one atomically, so
+// a failed or interrupted store can never leave the record empty.
+func lavinOffsetQueueArgs() amqp.Table {
+	return amqp.Table{"x-max-length": 1, "x-overflow": "drop-head"}
+}
+
 func lavinOffsetQueueName(streamName string, consumerName string) string {
-	name := lavinOffsetQueuePrefix + sanitizeOffsetName(streamName) + "." + sanitizeOffsetName(consumerName)
+	sanitizedStream := sanitizeOffsetName(streamName)
+	sanitizedConsumer := sanitizeOffsetName(consumerName)
+	name := lavinOffsetQueuePrefix + sanitizedStream + "." + sanitizedConsumer
+	if sanitizedStream != streamName || sanitizedConsumer != consumerName {
+		// Sanitization is many-to-one ("a/b" and "a:b" both become
+		// "a_b"); suffix a hash of the originals so distinct streams or
+		// consumer groups never share an offset record. Names that need
+		// no sanitization keep their queue, so existing records stay valid.
+		sum := sha256.Sum256([]byte(streamName + "\x00" + consumerName))
+		name += fmt.Sprintf("-%x", sum[:4])
+	}
 	if len(name) > 255 {
 		sum := sha256.Sum256([]byte(streamName + "\x00" + consumerName))
 		name = fmt.Sprintf("%s%x", lavinOffsetQueuePrefix, sum)
@@ -530,10 +581,7 @@ func (c *lavinStreamConnection) StoreOffset(streamName string, consumerName stri
 	if maxSeen, ok := c.offsetMax[queue]; ok && offset < maxSeen {
 		return nil
 	}
-	if _, err := ch.QueueDeclare(queue, true, false, false, false, nil); err != nil {
-		return err
-	}
-	if _, err := ch.QueuePurge(queue, false); err != nil {
+	if _, err := ch.QueueDeclare(queue, true, false, false, false, lavinOffsetQueueArgs()); err != nil {
 		return err
 	}
 	dc, err := ch.PublishWithDeferredConfirmWithContext(context.Background(), "", queue, false, false,
@@ -561,7 +609,7 @@ func (c *lavinStreamConnection) GetConsumerOffset(streamName string, consumerNam
 	defer c.offsetMu.Unlock()
 
 	queue := lavinOffsetQueueName(streamName, consumerName)
-	if _, err := ch.QueueDeclare(queue, true, false, false, false, nil); err != nil {
+	if _, err := ch.QueueDeclare(queue, true, false, false, false, lavinOffsetQueueArgs()); err != nil {
 		return 0, err
 	}
 	delivery, ok, err := ch.Get(queue, true)

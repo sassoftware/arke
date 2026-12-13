@@ -151,9 +151,13 @@ AMQP 0-9-1:
   which stores the last *delivered* message on ack, and in
   2.12.1 probing sometimes resumed from the beginning or
   replayed the backlog — arke stores offsets itself:
-  `StoreOffset` purge-publishes the decimal offset to a durable
-  per-(stream, consumer) queue named
-  `arke.streamoffsets.<stream>.<consumer>` (sanitized, hashed
+  `StoreOffset` publishes the decimal offset to a durable
+  single-message per-(stream, consumer) queue
+  (`x-max-length: 1`, `x-overflow: drop-head`, so each publish
+  atomically replaces the stored value and an interrupted store
+  cannot empty the record) named
+  `arke.streamoffsets.<stream>.<consumer>` (sanitized, with a
+  hash suffix when sanitization changes a name, hashed outright
   if over 255 characters), confirmed by the broker, with a
   per-connection monotonic guard so out-of-order concurrent
   acks cannot rewind an offset. `GetConsumerOffset` reads it
@@ -165,7 +169,11 @@ AMQP 0-9-1:
 - **Ack semantics.** The AMQP delivery is acked once the
   handler accepts it; the durable resume position is arke's
   stored offset, written when the client acks. Stream messages
-  are never removed by acking on either broker.
+  are never removed by acking on either broker. If the shim's
+  AMQP connection closes (broker restart, TCP drop), the next
+  stream call rebuilds the stream connection; publishers and
+  consumers on the old connection are not carried over
+  (RabbitMQ's HA clients reconnect in place instead).
 - **Consumer groups** map to the consumer name used as the
   offset-queue key, as on RabbitMQ.
 - **Single-active-consumer is not emulated.** The shim accepts
@@ -204,9 +212,11 @@ These are recorded as `shortcut:` comments in
    retention (`x-max-age`, `x-max-length`, …) has not dropped
    messages from the head. Retention on LavinMQ is evaluated
    per whole segment, so counts also move in steps.
-3. **Dedup memory is per consumer lifetime.** Restarting a
-   consumer (or arke) can let duplicates through that RabbitMQ
-   would suppress by publishing ID.
+3. **Dedup memory is bounded per consumer.** The dedup cache
+   holds the last 100000 publisher/publishing-id pairs for one
+   consumer's lifetime; restarting a consumer (or arke), or
+   exceeding the bound, can let duplicates through that
+   RabbitMQ would suppress by publishing ID.
 4. **No single-active-consumer on LavinMQ streams** (above).
 5. **Offset monotonicity is per connection.** Two arke
    instances sharing a consumer group can still race their

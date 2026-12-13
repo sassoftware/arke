@@ -1619,7 +1619,15 @@ func (prov *amqp091provider) getStreamConnection(bd *BrokerDetails) *pb.Error {
 	bd.streamConnMu.Lock()
 	defer bd.streamConnMu.Unlock()
 	if bd.StreamConnection != nil {
-		return nil
+		if !bd.brokerIsLavinMQ() || !bd.StreamConnection.IsClosed() {
+			return nil
+		}
+		// The LavinMQ shim owns a plain AMQP connection with no internal
+		// reconnect (unlike RabbitMQ's HA stream clients), so a closed
+		// stream connection must be rebuilt here or every stream call
+		// fails with "connection closed" until the client disconnects.
+		_ = bd.StreamConnection.Close()
+		bd.StreamConnection = nil
 	}
 	if bd.brokerIsLavinMQ() {
 		// LavinMQ has no RabbitMQ Streams listener, but its stream queues

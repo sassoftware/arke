@@ -5,9 +5,12 @@ package amqp091
 
 import (
 	"strings"
+	"sync"
 	"testing"
 
 	amqp "github.com/rabbitmq/amqp091-go"
+	streamamqp "github.com/rabbitmq/rabbitmq-stream-go-client/pkg/amqp"
+	"github.com/rabbitmq/rabbitmq-stream-go-client/pkg/stream"
 	pb "github.com/sassoftware/arke/api"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -27,6 +30,7 @@ const (
 	lavinMQProduct  = "LavinMQ"
 	rabbitMQProduct = "RabbitMQ"
 	productKey      = "product"
+	guestCredential = "guest"
 )
 
 func TestServerProductFromProperties(t *testing.T) {
@@ -49,7 +53,7 @@ func TestGetStreamConnectionLavinMQ(t *testing.T) {
 		serverProduct: lavinMQProduct,
 		connectionConfig: &pb.ConnectionConfiguration{
 			Host: "127.0.0.1", Port: 1,
-			Credentials: &pb.Credentials{Username: "guest", Password: "guest"},
+			Credentials: &pb.Credentials{Username: guestCredential, Password: guestCredential},
 		},
 	}
 	// LavinMQ gets an AMQP-backed stream connection; dialing an
@@ -89,8 +93,14 @@ func TestLavinStreamConsumeArgs(t *testing.T) {
 }
 
 func TestLavinOffsetQueueName(t *testing.T) {
+	// Names needing no sanitization keep their plain queue name, so
+	// offset records written before the hash suffix existed stay valid.
 	assert.Equal(t, "arke.streamoffsets.s1.consA", lavinOffsetQueueName("s1", "consA"))
-	assert.Equal(t, "arke.streamoffsets.a_b.c_d", lavinOffsetQueueName("a/b", "c:d"))
+	// Sanitization is many-to-one; names that sanitize to the same queue
+	// name must still map to different queues via the hash suffix.
+	assert.NotEqual(t, lavinOffsetQueueName("a/b", "c"), lavinOffsetQueueName("a:b", "c"))
+	assert.NotEqual(t, lavinOffsetQueueName("a", "b/c"), lavinOffsetQueueName("a", "b:c"))
+	assert.True(t, strings.HasPrefix(lavinOffsetQueueName("a/b", "c"), "arke.streamoffsets.a_b.c-"))
 	long := strings.Repeat("x", 300)
 	assert.LessOrEqual(t, len(lavinOffsetQueueName(long, long)), 255)
 }
@@ -100,6 +110,82 @@ func TestSetStreamConsumerOffset(t *testing.T) {
 	setStreamConsumerOffset(consumer, 42)
 	assert.Equal(t, int64(42), consumer.GetOffset())
 	assert.Equal(t, "", consumer.GetStreamName())
+
+	// The write runs on the consume goroutine while ack handling reads
+	// GetOffset on other goroutines; go test -race guards the locking.
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 1000 {
+				_ = consumer.GetOffset()
+			}
+		}()
+	}
+	for i := int64(0); i < 1000; i++ {
+		setStreamConsumerOffset(consumer, i)
+	}
+	wg.Wait()
+}
+
+func TestGetStreamConnectionLavinMQRebuildsClosedConnection(t *testing.T) {
+	prov := &amqp091provider{}
+	bd := &BrokerDetails{
+		serverProduct:    lavinMQProduct,
+		StreamConnection: &lavinStreamConnection{closed: true},
+		connectionConfig: &pb.ConnectionConfiguration{
+			Host: "127.0.0.1", Port: 1,
+			Credentials: &pb.Credentials{Username: guestCredential, Password: guestCredential},
+		},
+	}
+	// A closed LavinMQ stream connection must be rebuilt (dial attempted,
+	// error surfaced, no stale connection kept), not returned as-is.
+	err := prov.getStreamConnection(bd)
+	require.NotNil(t, err)
+	assert.Contains(t, err.GetMessage(), "failed to create stream connection")
+	assert.Nil(t, bd.StreamConnection)
+}
+
+type fakeAcknowledger struct{}
+
+func (fakeAcknowledger) Ack(uint64, bool) error        { return nil }
+func (fakeAcknowledger) Nack(uint64, bool, bool) error { return nil }
+func (fakeAcknowledger) Reject(uint64, bool) error     { return nil }
+
+func TestConsumeLoopDedupAndOffsetFallback(t *testing.T) {
+	conn := &lavinStreamConnection{}
+	deliveries := make(chan amqp.Delivery, 3)
+	deliveries <- amqp.Delivery{
+		Acknowledger: fakeAcknowledger{},
+		Headers:      amqp.Table{lavinStreamOffsetArg: int64(5), lavinDedupHeaderName: "pub:1"},
+		Body:         []byte("one"),
+	}
+	deliveries <- amqp.Delivery{
+		Acknowledger: fakeAcknowledger{},
+		Headers:      amqp.Table{lavinStreamOffsetArg: int64(6), lavinDedupHeaderName: "pub:1"},
+		Body:         []byte("one-dup"),
+	}
+	deliveries <- amqp.Delivery{
+		Acknowledger: fakeAcknowledger{},
+		Body:         []byte("two"),
+	}
+	close(deliveries)
+
+	var bodies []string
+	var offsets []int64
+	handler := func(ctx stream.ConsumerContext, msg *streamamqp.Message) {
+		bodies = append(bodies, string(msg.Data[0]))
+		offsets = append(offsets, ctx.Consumer.GetOffset())
+		_, leaked := msg.ApplicationProperties[lavinDedupHeaderName]
+		assert.False(t, leaked, "dedup header must be stripped before handler")
+	}
+	conn.consumeLoop(deliveries, handler)
+
+	// The duplicate publish is filtered; the headerless delivery falls
+	// back to the next offset after the previous delivery (6 -> 5+1).
+	assert.Equal(t, []string{"one", "two"}, bodies)
+	assert.Equal(t, []int64{4, 6}, offsets)
 }
 
 func TestAddReceivedTimestampHeader(t *testing.T) {
