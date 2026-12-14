@@ -228,10 +228,10 @@ func Test_SubscriptionDeliveryTimeoutOnlyRecoversWhenReleaseSettlementFails(t *t
 		}
 		message := &amqp.Message{}
 		delivery := &subscriptionDeliveryStub{message: message}
-		subscription.addActiveDelivery("timed-out-message", &activeDelivery{subscription: subscription, delivery: delivery})
+		subscription.addActiveDelivery("timed-out-message", activeDelivery{subscription: subscription, delivery: delivery})
 		otherMessage := &amqp.Message{}
 		otherDelivery := &subscriptionDeliveryStub{message: otherMessage}
-		subscription.addActiveDelivery("other-message", &activeDelivery{subscription: subscription, delivery: otherDelivery})
+		subscription.addActiveDelivery("other-message", activeDelivery{subscription: subscription, delivery: otherDelivery})
 		deliveryTimeout := make(chan deliveryReleaseEvent, 1)
 		receiveErrors := make(chan error, 1)
 		session := &consumerSession{
@@ -275,7 +275,7 @@ func Test_SubscriptionDeliveryTimeoutOnlyRecoversWhenReleaseSettlementFails(t *t
 		}
 		message := &amqp.Message{}
 		delivery := &subscriptionDeliveryStub{message: message}
-		subscription.addActiveDelivery("timed-out-message", &activeDelivery{subscription: subscription, delivery: delivery})
+		subscription.addActiveDelivery("timed-out-message", activeDelivery{subscription: subscription, delivery: delivery})
 		deliveryTimeout := make(chan deliveryReleaseEvent, 1)
 		session := &consumerSession{
 			startedAt:       time.Now(),
@@ -352,8 +352,8 @@ func Test_SubscriptionDeliveryReleasedBeforeRegistrationIsNotForwarded(t *testin
 		assert.NotEqual(t, []byte("already released"), forwarded.Body)
 		active, ok := bd.ActiveMessages.Get(forwarded.Uuid)
 		require.True(t, ok)
-		require.IsType(t, &activeDelivery{}, active)
-		assert.Same(t, nextDelivery, active.(*activeDelivery).delivery)
+		require.IsType(t, activeDelivery{}, active)
+		assert.Same(t, nextDelivery, active.(activeDelivery).delivery)
 		assert.Equal(t, 1, bd.ActiveMessages.Length())
 	case <-time.After(time.Second):
 		t.Fatal("next delivery was not forwarded after suppressing the released delivery")
@@ -489,7 +489,7 @@ func Test_SubscriptionRunningCancellationUnblocksMessageForwarding(t *testing.T)
 	source := newTestQueueSource()
 	subscription := newTestSubscription(t, ctx, source, consumer, make(chan *pb.Message))
 	otherSubscription := &ConsumerSessionManager{}
-	otherDelivery := &activeDelivery{subscription: otherSubscription, delivery: delivery}
+	otherDelivery := activeDelivery{subscription: otherSubscription, delivery: delivery}
 	subscription.bd.ActiveMessages.Add("other-subscription-message", otherDelivery)
 	result := make(chan sessionState, 1)
 	go func() {
@@ -508,7 +508,7 @@ func Test_SubscriptionRunningCancellationUnblocksMessageForwarding(t *testing.T)
 	assert.Equal(t, 1, subscription.bd.ActiveMessages.Length())
 	got, ok := subscription.bd.ActiveMessages.Get("other-subscription-message")
 	assert.True(t, ok)
-	assert.Same(t, otherDelivery, got)
+	assert.Equal(t, otherDelivery, got)
 }
 
 func Test_SubscriptionRunningReceiveErrorUnblocksMessageForwarding(t *testing.T) {

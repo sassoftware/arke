@@ -618,7 +618,7 @@ func Test_amqp10provider_Ack(t *testing.T) {
 	prov, ctx, bd := newAckTestProvider(t)
 	deliveryCtx := &subscriptionDeliveryStub{}
 	subscription := &ConsumerSessionManager{SessionManager: SessionManager{bd: bd}}
-	active := &activeDelivery{subscription: subscription, delivery: deliveryCtx}
+	active := activeDelivery{subscription: subscription, delivery: deliveryCtx}
 	bd.ActiveMessages.Add("message-id", active)
 
 	err := prov.Ack(ctx, "message-id")
@@ -633,7 +633,7 @@ func Test_amqp10provider_Ack(t *testing.T) {
 func Test_amqp10provider_AckUnknownUUID(t *testing.T) {
 	prov, ctx, bd := newAckTestProvider(t)
 	deliveryCtx := &subscriptionDeliveryStub{}
-	bd.ActiveMessages.Add("other-id", &activeDelivery{subscription: &ConsumerSessionManager{}, delivery: deliveryCtx})
+	bd.ActiveMessages.Add("other-id", activeDelivery{subscription: &ConsumerSessionManager{}, delivery: deliveryCtx})
 
 	err := prov.Ack(ctx, "unknown-id")
 
@@ -659,7 +659,7 @@ func Test_amqp10provider_AckSettlementError(t *testing.T) {
 	wantErr := errors.New("accept failed")
 	deliveryCtx := &subscriptionDeliveryStub{accept: func(context.Context) error { return wantErr }}
 	subscription := &ConsumerSessionManager{SessionManager: SessionManager{bd: bd}}
-	active := &activeDelivery{subscription: subscription, delivery: deliveryCtx}
+	active := activeDelivery{subscription: subscription, delivery: deliveryCtx}
 	bd.ActiveMessages.Add("message-id", active)
 
 	err := prov.Ack(ctx, "message-id")

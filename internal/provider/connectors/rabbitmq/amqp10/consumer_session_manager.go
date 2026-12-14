@@ -50,8 +50,9 @@ type ConsumerSessionManager struct {
 	messageCh       chan<- *pb.Message
 	session         *consumerSession
 	deliveryIndexMu sync.Mutex
-	// The broker release callback returns the original message pointer, while
-	// MessageID may be absent or reused; this reverse index avoids a full scan.
+	// The broker release callback returns the original message pointer. AMQP's
+	// MessageID is optional and producer-supplied, so it may be absent or reused;
+	// this reverse index avoids a full scan and does not depend on MessageID.
 	deliveryUUIDByMessage map[*goamqp.Message]string
 	// Releases can arrive before Receive's buffered delivery is registered.
 	releasedMessages map[*goamqp.Message]struct{}
@@ -277,7 +278,7 @@ func (s *ConsumerSessionManager) deliver(session *consumerSession, delCtx ramqp.
 	if m == nil {
 		return sessionStateNone, false
 	}
-	active := &activeDelivery{subscription: s, delivery: delCtx}
+	active := activeDelivery{subscription: s, delivery: delCtx}
 	if !s.addActiveDelivery(m.Uuid, active) {
 		return sessionStateNone, false
 	}
@@ -318,7 +319,9 @@ func (s *ConsumerSessionManager) deliver(session *consumerSession, delCtx ramqp.
 
 // recoverFromDeliveryReleaseSettlementError handles a failed settlement of a
 // delivery already released by RabbitMQ. The timeout itself is not a consumer
-// failure: a successful Accept unlocks the existing consumer for redelivery.
+// failure, but only a successful Accept confirms the broker has unlocked the
+// consumer; on failure, recreate the session rather than keep using a consumer
+// whose released delivery may still be blocking it.
 func (s *ConsumerSessionManager) recoverFromDeliveryReleaseSettlementError(session *consumerSession, err error) sessionState {
 	if time.Since(session.startedAt) >= consumerStableDuration {
 		s.resetRecovery()
@@ -356,7 +359,7 @@ func (s *ConsumerSessionManager) removeActiveDelivery(message *goamqp.Message, r
 	}
 	value, ok := s.bd.ActiveMessages.Get(uuid)
 	if ok {
-		delivery, ok := value.(*activeDelivery)
+		delivery, ok := value.(activeDelivery)
 		if ok && delivery.subscription == s && delivery.delivery != nil && delivery.delivery.Message() == message {
 			s.bd.ActiveMessages.DeleteIfEqual(uuid, delivery)
 		}
@@ -366,10 +369,10 @@ func (s *ConsumerSessionManager) removeActiveDelivery(message *goamqp.Message, r
 	}
 }
 
-func (s *ConsumerSessionManager) addActiveDelivery(uuid string, delivery *activeDelivery) bool {
+func (s *ConsumerSessionManager) addActiveDelivery(uuid string, delivery activeDelivery) bool {
 	s.deliveryIndexMu.Lock()
 	defer s.deliveryIndexMu.Unlock()
-	if delivery != nil && delivery.delivery != nil {
+	if delivery.delivery != nil {
 		message := delivery.delivery.Message()
 		if _, wasReleased := s.releasedMessages[message]; wasReleased {
 			delete(s.releasedMessages, message)
@@ -380,7 +383,7 @@ func (s *ConsumerSessionManager) addActiveDelivery(uuid string, delivery *active
 	// UUIDs are expected to be unique, but clear an old index entry if one is
 	// replaced before installing the new active delivery.
 	if value, ok := s.bd.ActiveMessages.Get(uuid); ok {
-		if previous, ok := value.(*activeDelivery); ok && previous.subscription == s && previous.delivery != nil {
+		if previous, ok := value.(activeDelivery); ok && previous.subscription == s && previous.delivery != nil {
 			previousMessage := previous.delivery.Message()
 			if s.deliveryUUIDByMessage[previousMessage] == uuid {
 				delete(s.deliveryUUIDByMessage, previousMessage)
@@ -389,7 +392,7 @@ func (s *ConsumerSessionManager) addActiveDelivery(uuid string, delivery *active
 	}
 
 	s.bd.ActiveMessages.Add(uuid, delivery)
-	if delivery == nil || delivery.delivery == nil {
+	if delivery.delivery == nil {
 		return true
 	}
 	message := delivery.delivery.Message()
@@ -403,11 +406,11 @@ func (s *ConsumerSessionManager) addActiveDelivery(uuid string, delivery *active
 	return true
 }
 
-func (s *ConsumerSessionManager) deleteActiveDelivery(uuid string, delivery *activeDelivery) {
+func (s *ConsumerSessionManager) deleteActiveDelivery(uuid string, delivery activeDelivery) {
 	s.deliveryIndexMu.Lock()
 	defer s.deliveryIndexMu.Unlock()
 
-	if delivery != nil && delivery.delivery != nil {
+	if delivery.delivery != nil {
 		message := delivery.delivery.Message()
 		if s.deliveryUUIDByMessage[message] == uuid {
 			delete(s.deliveryUUIDByMessage, message)
@@ -416,7 +419,7 @@ func (s *ConsumerSessionManager) deleteActiveDelivery(uuid string, delivery *act
 	s.bd.ActiveMessages.DeleteIfEqual(uuid, delivery)
 }
 
-func deleteTrackedActiveDelivery(bd *BrokerDetails, uuid string, delivery *activeDelivery) {
+func deleteTrackedActiveDelivery(bd *BrokerDetails, uuid string, delivery activeDelivery) {
 	if delivery.subscription == nil {
 		bd.ActiveMessages.Delete(uuid)
 		return
@@ -433,7 +436,7 @@ func (s *ConsumerSessionManager) cleanupActiveDeliveries() {
 		if !ok {
 			continue
 		}
-		delivery, ok := value.(*activeDelivery)
+		delivery, ok := value.(activeDelivery)
 		if ok && delivery.subscription == s {
 			s.bd.ActiveMessages.DeleteIfEqual(uuid, delivery)
 		}
