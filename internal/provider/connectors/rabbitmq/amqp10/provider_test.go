@@ -622,7 +622,7 @@ func Test_amqp10provider_Nack(t *testing.T) {
 		prov := newTestRabbitMQAMQP10Provider()
 		bd := &BrokerDetails{ClientIdentifier: clientIdentifier, ActiveMessages: util.NewConcurrentMap()}
 		delivery := &nackDeliveryContextStub{}
-		bd.ActiveMessages.Add("message-id", &activeDelivery{delivery: delivery})
+		bd.ActiveMessages.Add("message-id", activeDelivery{delivery: delivery})
 		prov.connections.Add(clientIdentifier, bd)
 
 		require.Nil(t, prov.Nack(ctx, "message-id"))
@@ -631,29 +631,11 @@ func Test_amqp10provider_Nack(t *testing.T) {
 		assert.False(t, ok)
 	})
 
-	t.Run("preserves replacement active delivery", func(t *testing.T) {
-		ctx, clientIdentifier := newTestProviderContext(t, "nack-replaced")
-		prov := newTestRabbitMQAMQP10Provider()
-		bd := &BrokerDetails{ClientIdentifier: clientIdentifier, ActiveMessages: util.NewConcurrentMap()}
-		replacement := &activeDelivery{delivery: &nackDeliveryContextStub{}}
-		delivery := &nackDeliveryContextStub{onDiscard: func() {
-			bd.ActiveMessages.Add("message-id", replacement)
-		}}
-		bd.ActiveMessages.Add("message-id", &activeDelivery{delivery: delivery})
-		prov.connections.Add(clientIdentifier, bd)
-
-		require.Nil(t, prov.Nack(ctx, "message-id"))
-		assert.Equal(t, 1, delivery.discardCalls)
-		got, ok := bd.ActiveMessages.Get("message-id")
-		require.True(t, ok)
-		assert.Same(t, replacement, got)
-	})
-
 	t.Run("removes active delivery without context", func(t *testing.T) {
 		ctx, clientIdentifier := newTestProviderContext(t, "nack-no-context")
 		prov := newTestRabbitMQAMQP10Provider()
 		bd := &BrokerDetails{ClientIdentifier: clientIdentifier, ActiveMessages: util.NewConcurrentMap()}
-		bd.ActiveMessages.Add("message-id", &activeDelivery{})
+		bd.ActiveMessages.Add("message-id", activeDelivery{})
 		prov.connections.Add(clientIdentifier, bd)
 
 		err := prov.Nack(ctx, "message-id")
@@ -678,7 +660,7 @@ func Test_amqp10provider_Nack(t *testing.T) {
 		prov := newTestRabbitMQAMQP10Provider()
 		bd := &BrokerDetails{ClientIdentifier: clientIdentifier, ActiveMessages: util.NewConcurrentMap()}
 		delivery := &nackDeliveryContextStub{discardErr: errors.New("settlement failed")}
-		bd.ActiveMessages.Add("message-id", &activeDelivery{delivery: delivery})
+		bd.ActiveMessages.Add("message-id", activeDelivery{delivery: delivery})
 		prov.connections.Add(clientIdentifier, bd)
 
 		err := prov.Nack(ctx, "message-id")

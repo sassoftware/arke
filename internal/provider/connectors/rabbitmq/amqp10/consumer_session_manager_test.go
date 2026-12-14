@@ -243,7 +243,7 @@ func Test_SubscriptionRunningCancellationUnblocksMessageForwarding(t *testing.T)
 	source := newTestQueueSource()
 	subscription := newTestSubscription(t, ctx, source, consumer, make(chan *pb.Message))
 	otherSubscription := &ConsumerSessionManager{}
-	otherDelivery := &activeDelivery{subscription: otherSubscription, delivery: delivery}
+	otherDelivery := activeDelivery{subscription: otherSubscription, delivery: delivery}
 	subscription.bd.ActiveMessages.Add("other-subscription-message", otherDelivery)
 	result := make(chan sessionState, 1)
 	go func() {
@@ -262,7 +262,7 @@ func Test_SubscriptionRunningCancellationUnblocksMessageForwarding(t *testing.T)
 	assert.Equal(t, 1, subscription.bd.ActiveMessages.Length())
 	got, ok := subscription.bd.ActiveMessages.Get("other-subscription-message")
 	assert.True(t, ok)
-	assert.Same(t, otherDelivery, got)
+	assert.Equal(t, otherDelivery, got)
 }
 
 func Test_SubscriptionRunningReceiveErrorUnblocksMessageForwarding(t *testing.T) {

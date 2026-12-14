@@ -237,7 +237,7 @@ func (s *ConsumerSessionManager) deliver(session *consumerSession, delCtx ramqp.
 	if m == nil {
 		return sessionStateNone, false
 	}
-	s.bd.ActiveMessages.Add(m.Uuid, &activeDelivery{subscription: s, delivery: delCtx})
+	s.bd.ActiveMessages.Add(m.Uuid, activeDelivery{subscription: s, delivery: delCtx})
 	for {
 		select {
 		case s.messageCh <- m:
@@ -268,7 +268,7 @@ func (s *ConsumerSessionManager) cleanupActiveDeliveries() {
 		if !ok {
 			continue
 		}
-		delivery, ok := value.(*activeDelivery)
+		delivery, ok := value.(activeDelivery)
 		if ok && delivery.subscription == s {
 			s.bd.ActiveMessages.DeleteIfEqual(uuid, delivery)
 		}
