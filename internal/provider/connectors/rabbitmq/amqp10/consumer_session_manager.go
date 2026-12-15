@@ -50,9 +50,10 @@ type ConsumerSessionManager struct {
 	messageCh       chan<- *pb.Message
 	session         *consumerSession
 	deliveryIndexMu sync.Mutex
-	// The broker release callback returns the original message pointer. AMQP's
-	// MessageID is optional and producer-supplied, so it may be absent or reused;
-	// this reverse index avoids a full scan and does not depend on MessageID.
+	// The broker release callback returns the original AMQP message object, not
+	// Arke's generated UUID. This reverse index maps that object back to the UUID
+	// in ActiveMessages without a full scan. AMQP MessageID is a separate,
+	// producer-supplied property and is not used for correlation.
 	deliveryUUIDByMessage map[*goamqp.Message]string
 	// Releases can arrive before Receive's buffered delivery is registered.
 	releasedMessages map[*goamqp.Message]struct{}
@@ -446,6 +447,8 @@ func (s *ConsumerSessionManager) cleanupActiveDeliveries() {
 }
 
 func (s *ConsumerSessionManager) recovering() (sessionState, *sessionStateTransitionError) {
+	// Recovery is scoped to this source's consumer. Releasing it closes the
+	// consumer link, not BrokerDetails' shared AMQP connection.
 	s.releaseSession()
 	return s.waitForReconnect("consumer", amqp.SourceName(s.source))
 }
