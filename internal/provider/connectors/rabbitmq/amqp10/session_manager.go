@@ -22,7 +22,7 @@ const (
 // sessionNotifier is implemented by every manager that BrokerDetails notifies
 // of connection events.
 type sessionNotifier interface {
-	notify(state sessionState, generation uint64)
+	notify(state lifecycleState, generation uint64)
 }
 
 // SessionManager holds the lifecycle machinery shared by the consumer and
@@ -37,13 +37,13 @@ type sessionNotifier interface {
 type SessionManager struct {
 	ctx                  context.Context
 	bd                   *BrokerDetails
-	state                *sessionStateMachine
+	state                *lifecycleStateMachine
 	recoveryAttempts     int
-	lastRecoveryError    *sessionStateTransitionError
+	lastRecoveryError    *lifecycleStateTransitionError
 	connectionGeneration uint64
 
 	eventMu           sync.Mutex
-	pendingEvent      sessionState
+	pendingEvent      lifecycleState
 	pendingGeneration uint64
 	eventWake         chan struct{}
 }
@@ -73,8 +73,8 @@ func (s *SessionManager) events() <-chan struct{} {
 // session manager without blocking. The transition mutex is held while running()
 // blocks, so events cannot go through transitionState. Stopping is never
 // downgraded by a later Recovering request.
-func (s *SessionManager) notify(state sessionState, generation uint64) {
-	if state != sessionStateRecovering && state != sessionStateStopping {
+func (s *SessionManager) notify(state lifecycleState, generation uint64) {
+	if state != lifecycleStateRecovering && state != lifecycleStateStopping {
 		return
 	}
 	s.events()
@@ -82,9 +82,9 @@ func (s *SessionManager) notify(state sessionState, generation uint64) {
 	defer s.eventMu.Unlock()
 
 	// Decide whether the new request replaces the pending one.
-	if s.pendingEvent != sessionStateStopping && // never replace stopping (terminal state)
-		(state == sessionStateStopping || // always accept stopping
-			s.pendingEvent != sessionStateRecovering || // skip redundant replacement
+	if s.pendingEvent != lifecycleStateStopping && // never replace stopping (terminal state)
+		(state == lifecycleStateStopping || // always accept stopping
+			s.pendingEvent != lifecycleStateRecovering || // skip redundant replacement
 			generation > s.pendingGeneration) { // unless its a newer generation
 		s.pendingEvent = state
 		s.pendingGeneration = generation
@@ -97,10 +97,10 @@ func (s *SessionManager) notify(state sessionState, generation uint64) {
 
 // takeEventAfter consumes an event, ignoring Recovering requests covered by the
 // consumer's generation. Newer reconnects and all Stopping requests must be handled.
-func (s *SessionManager) takeEventAfter(generation uint64) sessionState {
+func (s *SessionManager) takeEventAfter(generation uint64) lifecycleState {
 	state, eventGeneration := s.takePendingEvent()
-	if state == sessionStateRecovering && eventGeneration <= generation {
-		return sessionStateNone
+	if state == lifecycleStateRecovering && eventGeneration <= generation {
+		return lifecycleStateNone
 	}
 	return state
 }
@@ -108,12 +108,12 @@ func (s *SessionManager) takeEventAfter(generation uint64) sessionState {
 // takePendingEvent atomically returns and clears the event and its generation,
 // so a concurrent notification cannot be lost or paired with the wrong generation.
 // A buffered wake-up may remain after the event is consumed.
-func (s *SessionManager) takePendingEvent() (sessionState, uint64) {
+func (s *SessionManager) takePendingEvent() (lifecycleState, uint64) {
 	s.eventMu.Lock()
 	defer s.eventMu.Unlock()
 	state := s.pendingEvent
 	generation := s.pendingGeneration
-	s.pendingEvent = sessionStateNone
+	s.pendingEvent = lifecycleStateNone
 	s.pendingGeneration = 0
 	return state, generation
 }
@@ -122,7 +122,7 @@ func (s *SessionManager) takePendingEvent() (sessionState, uint64) {
 func (s *SessionManager) peekStopping() bool {
 	s.eventMu.Lock()
 	defer s.eventMu.Unlock()
-	return s.pendingEvent == sessionStateStopping
+	return s.pendingEvent == lifecycleStateStopping
 }
 
 func (s *SessionManager) resetRecovery() {
@@ -132,8 +132,8 @@ func (s *SessionManager) resetRecovery() {
 
 // resetRecoveryIfRecovering clears the failure count when a connection event,
 // rather than a resource failure, is what sends the manager to Recovering.
-func (s *SessionManager) resetRecoveryIfRecovering(next sessionState) {
-	if next == sessionStateRecovering {
+func (s *SessionManager) resetRecoveryIfRecovering(next lifecycleState) {
+	if next == lifecycleStateRecovering {
 		s.resetRecovery()
 	}
 }
@@ -142,34 +142,34 @@ func (s *SessionManager) resetRecoveryIfRecovering(next sessionState) {
 // true the caller must return next; otherwise it creates its resource.
 // register adds the manager to its BrokerDetails registry; it runs before the
 // connection snapshot so that no connection event can be missed.
-func (s *SessionManager) preflight(register func()) (next sessionState, done bool) {
+func (s *SessionManager) preflight(register func()) (next lifecycleState, done bool) {
 	if s.bd.ClientDisconnect.Load() {
-		return sessionStateStopped, true
+		return lifecycleStateStopped, true
 	}
 	if register != nil {
 		register()
 	}
 	state, generation := s.bd.connectionSnapshot()
 	s.connectionGeneration = generation
-	if next := s.takeEventAfter(generation); next != sessionStateNone {
+	if next := s.takeEventAfter(generation); next != lifecycleStateNone {
 		s.resetRecoveryIfRecovering(next)
 		return next, true
 	}
 	if state == provider.CLOSED || state == provider.DISCONNECTED {
-		return sessionStateStopping, true
+		return lifecycleStateStopping, true
 	}
 	if state != provider.CONNECTED {
 		s.resetRecovery()
-		return sessionStateRecovering, true
+		return lifecycleStateRecovering, true
 	}
-	return sessionStateNone, false
+	return lifecycleStateNone, false
 }
 
 // waitForReconnect is the body of a recovering hook, run after the caller has
 // released its resource. It returns Starting once the connection is back.
-func (s *SessionManager) waitForReconnect(name, target string) (sessionState, *sessionStateTransitionError) {
-	transitionErr := func(err error, msg string) *sessionStateTransitionError {
-		return &sessionStateTransitionError{
+func (s *SessionManager) waitForReconnect(name, target string) (lifecycleState, *lifecycleStateTransitionError) {
+	transitionErr := func(err error, msg string) *lifecycleStateTransitionError {
+		return &lifecycleStateTransitionError{
 			err:              err,
 			msg:              msg,
 			name:             name,
@@ -178,19 +178,19 @@ func (s *SessionManager) waitForReconnect(name, target string) (sessionState, *s
 		}
 	}
 	if s.ctx.Err() != nil || s.bd.ClientDisconnect.Load() {
-		return sessionStateStopping, nil
+		return lifecycleStateStopping, nil
 	}
 	// A Recovering event is moot while already recovering; only Stopping matters.
-	if event, _ := s.takePendingEvent(); event == sessionStateStopping {
-		return sessionStateStopping, nil
+	if event, _ := s.takePendingEvent(); event == lifecycleStateStopping {
+		return lifecycleStateStopping, nil
 	}
 	s.recoveryAttempts++
 	if s.recoveryAttempts >= maxRecoveryAttempts {
 		if s.lastRecoveryError != nil {
-			return sessionStateStopping, s.lastRecoveryError
+			return lifecycleStateStopping, s.lastRecoveryError
 		}
 		exhausted := fmt.Sprintf("%s recovery attempts exhausted", name)
-		return sessionStateStopping, transitionErr(errors.New(exhausted), exhausted)
+		return lifecycleStateStopping, transitionErr(errors.New(exhausted), exhausted)
 	}
 	timer := time.NewTimer(recoveryBackoff(s.recoveryAttempts))
 	defer timer.Stop()
@@ -199,17 +199,17 @@ wait:
 	for {
 		select {
 		case <-s.ctx.Done():
-			return sessionStateStopping, nil
+			return lifecycleStateStopping, nil
 		case <-events:
 			if s.peekStopping() {
-				return sessionStateStopping, nil
+				return lifecycleStateStopping, nil
 			}
 		case <-timer.C:
 			break wait
 		}
 	}
 	if s.bd.ClientDisconnect.Load() || s.peekStopping() {
-		return sessionStateStopping, nil
+		return lifecycleStateStopping, nil
 	}
 	waitCtx, cancel := context.WithTimeout(s.ctx, provider.CONNECTTIMEOUT*time.Second)
 	defer cancel()
@@ -217,7 +217,7 @@ wait:
 		state, generation := s.bd.connectionSnapshot()
 		if state == provider.CONNECTED {
 			s.connectionGeneration = generation
-			return sessionStateStarting, nil
+			return lifecycleStateStarting, nil
 		}
 		if state == provider.CLOSED || state == provider.DISCONNECTED {
 			break
@@ -227,10 +227,10 @@ wait:
 		}
 	}
 	if s.ctx.Err() != nil || s.bd.ClientDisconnect.Load() || s.peekStopping() {
-		return sessionStateStopping, nil
+		return lifecycleStateStopping, nil
 	}
 	if s.lastRecoveryError != nil {
-		return sessionStateStopping, s.lastRecoveryError
+		return lifecycleStateStopping, s.lastRecoveryError
 	}
-	return sessionStateStopping, transitionErr(errors.New("broker connection is unavailable"), "failed to recover broker connection")
+	return lifecycleStateStopping, transitionErr(errors.New("broker connection is unavailable"), "failed to recover broker connection")
 }

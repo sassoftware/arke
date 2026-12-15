@@ -66,13 +66,13 @@ type activeDelivery struct {
 }
 
 func (s *ConsumerSessionManager) configureStateTransitions() {
-	s.state.registerTransitionFunc(sessionStateStarting, s.starting)
-	s.state.registerTransitionFunc(sessionStateRunning, s.running)
-	s.state.registerTransitionFunc(sessionStateRecovering, s.recovering)
-	s.state.registerTransitionFunc(sessionStateStopping, s.stopping)
+	s.state.registerTransitionFunc(lifecycleStateStarting, s.starting)
+	s.state.registerTransitionFunc(lifecycleStateRunning, s.running)
+	s.state.registerTransitionFunc(lifecycleStateRecovering, s.recovering)
+	s.state.registerTransitionFunc(lifecycleStateStopping, s.stopping)
 }
 
-func (s *ConsumerSessionManager) starting() (sessionState, *sessionStateTransitionError) {
+func (s *ConsumerSessionManager) starting() (lifecycleState, *lifecycleStateTransitionError) {
 	register := func() { s.bd.consumerSessionManagers.Add(subscriptionKey(s.source), s) }
 	if next, done := s.preflight(register); done {
 		return next, nil
@@ -84,12 +84,12 @@ func (s *ConsumerSessionManager) starting() (sessionState, *sessionStateTransiti
 		return next, transitionErr
 	}
 	s.session = s.startReceiving(consumer, queueName, deliveryTimeout)
-	return sessionStateRunning, nil
+	return lifecycleStateRunning, nil
 }
 
-func (s *ConsumerSessionManager) running() (sessionState, *sessionStateTransitionError) {
+func (s *ConsumerSessionManager) running() (lifecycleState, *lifecycleStateTransitionError) {
 	if s.session == nil {
-		return sessionStateRecovering, nil
+		return lifecycleStateRecovering, nil
 	}
 	return s.consume(s.session)
 }
@@ -108,7 +108,7 @@ func (s *ConsumerSessionManager) releaseSession() {
 // createConsumer creates an AMQP 1.0 consumer and returns its delivery-release
 // event channel. If creation fails, it returns a nil consumer, the state to
 // enter next, and any transition error.
-func (s *ConsumerSessionManager) createConsumer(queueName string) (rabbitMQAMQP10ConsumerShim, <-chan deliveryReleaseEvent, sessionState, *sessionStateTransitionError) {
+func (s *ConsumerSessionManager) createConsumer(queueName string) (rabbitMQAMQP10ConsumerShim, <-chan deliveryReleaseEvent, lifecycleState, *lifecycleStateTransitionError) {
 	linkName := fmt.Sprintf("%s-consumer-%s", s.bd.ClientIdentifier, queueName)
 	deliveryTimeoutBuffer := int(s.source.GetPrefetchCount())
 	if deliveryTimeoutBuffer <= 0 {
@@ -148,24 +148,24 @@ func (s *ConsumerSessionManager) createConsumer(queueName string) (rabbitMQAMQP1
 	conn := s.bd.connection()
 	if conn == nil {
 		// disconnect() clears the connection, so there is nothing to consume from.
-		return nil, deliveryTimeout, sessionStateStopping, nil
+		return nil, deliveryTimeout, lifecycleStateStopping, nil
 	}
 	consumer, err := conn.NewConsumer(s.ctx, queueName, opts)
 	if err != nil {
 		if s.ctx.Err() != nil || s.bd.ClientDisconnect.Load() {
-			return nil, deliveryTimeout, sessionStateStopping, nil
+			return nil, deliveryTimeout, lifecycleStateStopping, nil
 		}
-		s.lastRecoveryError = &sessionStateTransitionError{
+		s.lastRecoveryError = &lifecycleStateTransitionError{
 			name:             "consumer",
 			err:              err,
 			msg:              "an error occurred while creating the consumer",
 			target:           queueName,
 			clientIdentifier: s.bd.ClientIdentifier,
 		}
-		return nil, deliveryTimeout, sessionStateRecovering, nil
+		return nil, deliveryTimeout, lifecycleStateRecovering, nil
 	}
 	if consumer == nil {
-		return nil, deliveryTimeout, sessionStateStopping, &sessionStateTransitionError{
+		return nil, deliveryTimeout, lifecycleStateStopping, &lifecycleStateTransitionError{
 			name:             "consumer",
 			err:              errors.New("connection returned a nil consumer"),
 			msg:              "failed to create consumer",
@@ -173,7 +173,7 @@ func (s *ConsumerSessionManager) createConsumer(queueName string) (rabbitMQAMQP1
 			clientIdentifier: s.bd.ClientIdentifier,
 		}
 	}
-	return consumer, deliveryTimeout, sessionStateNone, nil
+	return consumer, deliveryTimeout, lifecycleStateNone, nil
 }
 
 func (s *ConsumerSessionManager) startReceiving(consumer rabbitMQAMQP10ConsumerShim, queueName string, deliveryTimeout <-chan deliveryReleaseEvent) *consumerSession {
@@ -225,35 +225,35 @@ func (s *ConsumerSessionManager) closeConsumer(session *consumerSession) {
 	s.cleanupActiveDeliveries()
 }
 
-func (s *ConsumerSessionManager) recoverFromReceiveError(session *consumerSession, err error) sessionState {
+func (s *ConsumerSessionManager) recoverFromReceiveError(session *consumerSession, err error) lifecycleState {
 	if s.ctx.Err() != nil || s.bd.ClientDisconnect.Load() {
-		return sessionStateStopping
+		return lifecycleStateStopping
 	}
 	util.Logger.Error(i18n.ConsumerReceiveError, s.bd.ClientIdentifier, session.queueName, err.Error())
 	if time.Since(session.startedAt) >= consumerStableDuration {
 		s.resetRecovery()
 	}
-	s.lastRecoveryError = &sessionStateTransitionError{
+	s.lastRecoveryError = &lifecycleStateTransitionError{
 		name:             "consumer",
 		err:              err,
 		msg:              "an error occurred while receiving a message",
 		target:           session.queueName,
 		clientIdentifier: s.bd.ClientIdentifier,
 	}
-	return sessionStateRecovering
+	return lifecycleStateRecovering
 }
 
 // consume runs until a connection event, receive failure, or cancellation ends
 // the consumer, and returns the state to enter next.
-func (s *ConsumerSessionManager) consume(session *consumerSession) (sessionState, *sessionStateTransitionError) {
+func (s *ConsumerSessionManager) consume(session *consumerSession) (lifecycleState, *lifecycleStateTransitionError) {
 	events := s.events()
 	for {
 		select {
 		case <-s.ctx.Done():
 			util.Logger.Info(i18n.ConsumerSessionManagerCtxCanceledStopping, s.bd.ClientIdentifier)
-			return sessionStateStopping, nil
+			return lifecycleStateStopping, nil
 		case <-events:
-			if next := s.takeEventAfter(s.connectionGeneration); next != sessionStateNone {
+			if next := s.takeEventAfter(s.connectionGeneration); next != lifecycleStateNone {
 				s.resetRecoveryIfRecovering(next)
 				return next, nil
 			}
@@ -274,14 +274,14 @@ func (s *ConsumerSessionManager) consume(session *consumerSession) (sessionState
 
 // deliver forwards one delivery to the subscriber. It reports leave=true with
 // the next state when the subscription must stop forwarding.
-func (s *ConsumerSessionManager) deliver(session *consumerSession, delCtx ramqp.IDeliveryContext, events <-chan struct{}) (next sessionState, leave bool) {
+func (s *ConsumerSessionManager) deliver(session *consumerSession, delCtx ramqp.IDeliveryContext, events <-chan struct{}) (next lifecycleState, leave bool) {
 	m := delCtxToMessage(delCtx, s.source)
 	if m == nil {
-		return sessionStateNone, false
+		return lifecycleStateNone, false
 	}
 	active := activeDelivery{subscription: s, delivery: delCtx}
 	if !s.addActiveDelivery(m.Uuid, active) {
-		return sessionStateNone, false
+		return lifecycleStateNone, false
 	}
 	for {
 		select {
@@ -289,7 +289,7 @@ func (s *ConsumerSessionManager) deliver(session *consumerSession, delCtx ramqp.
 			util.Logger.Debugf("message forwarded to channel: %s", m.Uuid)
 			s.bd.consumed.Add(1)
 			s.resetRecovery()
-			return sessionStateNone, false
+			return lifecycleStateNone, false
 		case err := <-session.receiveErrors:
 			return s.recoverFromReceiveError(session, err), true
 		case release := <-session.deliveryTimeout:
@@ -301,11 +301,11 @@ func (s *ConsumerSessionManager) deliver(session *consumerSession, delCtx ramqp.
 			// Compare identity: MessageID may be absent or reused, and this does not
 			// inspect the message payload.
 			if delCtx.Message() == release.message {
-				return sessionStateNone, false
+				return lifecycleStateNone, false
 			}
 		case <-events:
 			// A wake-up can outlive its event, so keep forwarding when none is pending.
-			if next := s.takeEventAfter(s.connectionGeneration); next != sessionStateNone {
+			if next := s.takeEventAfter(s.connectionGeneration); next != lifecycleStateNone {
 				s.deleteActiveDelivery(m.Uuid, active)
 				s.resetRecoveryIfRecovering(next)
 				return next, true
@@ -313,7 +313,7 @@ func (s *ConsumerSessionManager) deliver(session *consumerSession, delCtx ramqp.
 		case <-s.ctx.Done():
 			util.Logger.Info(i18n.ConsumerSessionManagerCtxCanceledWhileFwd, s.bd.ClientIdentifier)
 			s.deleteActiveDelivery(m.Uuid, active)
-			return sessionStateStopping, true
+			return lifecycleStateStopping, true
 		}
 	}
 }
@@ -321,20 +321,20 @@ func (s *ConsumerSessionManager) deliver(session *consumerSession, delCtx ramqp.
 // recoverFromDeliveryReleaseSettlementError handles a failed settlement of a
 // delivery already released by RabbitMQ. The timeout itself is not a consumer
 // failure, but only a successful Accept confirms the broker has unlocked the
-// consumer; on failure, recreate the session rather than keep using a consumer
+// consumer; on failure, recreate the consumer rather than keep using a consumer
 // whose released delivery may still be blocking it.
-func (s *ConsumerSessionManager) recoverFromDeliveryReleaseSettlementError(session *consumerSession, err error) sessionState {
+func (s *ConsumerSessionManager) recoverFromDeliveryReleaseSettlementError(session *consumerSession, err error) lifecycleState {
 	if time.Since(session.startedAt) >= consumerStableDuration {
 		s.resetRecovery()
 	}
-	s.lastRecoveryError = &sessionStateTransitionError{
+	s.lastRecoveryError = &lifecycleStateTransitionError{
 		name:             "consumer",
 		err:              err,
 		msg:              "failed to acknowledge timed-out delivery release",
 		target:           session.queueName,
 		clientIdentifier: s.bd.ClientIdentifier,
 	}
-	return sessionStateRecovering
+	return lifecycleStateRecovering
 }
 
 func (s *ConsumerSessionManager) removeActiveDelivery(message *goamqp.Message, rememberUnregistered bool) {
@@ -446,16 +446,16 @@ func (s *ConsumerSessionManager) cleanupActiveDeliveries() {
 	s.releasedMessages = nil
 }
 
-func (s *ConsumerSessionManager) recovering() (sessionState, *sessionStateTransitionError) {
+func (s *ConsumerSessionManager) recovering() (lifecycleState, *lifecycleStateTransitionError) {
 	// Recovery is scoped to this source's consumer. Releasing it closes the
 	// consumer link, not BrokerDetails' shared AMQP connection.
 	s.releaseSession()
 	return s.waitForReconnect("consumer", amqp.SourceName(s.source))
 }
 
-func (s *ConsumerSessionManager) stopping() (sessionState, *sessionStateTransitionError) {
+func (s *ConsumerSessionManager) stopping() (lifecycleState, *lifecycleStateTransitionError) {
 	s.releaseSession()
 	// Only remove our own entry; a newer subscription may now own this key.
 	s.bd.consumerSessionManagers.DeleteIfEqual(subscriptionKey(s.source), s)
-	return sessionStateStopped, nil
+	return lifecycleStateStopped, nil
 }

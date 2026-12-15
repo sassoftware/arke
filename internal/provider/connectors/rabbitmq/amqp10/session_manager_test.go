@@ -24,26 +24,26 @@ func Test_SessionManager_preflight(t *testing.T) {
 		name         string
 		connState    uint32
 		disconnect   bool
-		pending      sessionState
+		pending      lifecycleState
 		pendingGen   uint64
-		wantNext     sessionState
+		wantNext     lifecycleState
 		wantDone     bool
 		wantRegister bool
 	}{
-		{name: "client disconnect stops without registering", connState: provider.CONNECTED, disconnect: true, wantNext: sessionStateStopped, wantDone: true},
+		{name: "client disconnect stops without registering", connState: provider.CONNECTED, disconnect: true, wantNext: lifecycleStateStopped, wantDone: true},
 		{name: "connected continues", connState: provider.CONNECTED, wantRegister: true},
-		{name: "closed stops", connState: provider.CLOSED, wantNext: sessionStateStopping, wantDone: true, wantRegister: true},
-		{name: "disconnected stops", connState: provider.DISCONNECTED, wantNext: sessionStateStopping, wantDone: true, wantRegister: true},
-		{name: "connecting recovers", connState: provider.CONNECTING, wantNext: sessionStateRecovering, wantDone: true, wantRegister: true},
-		{name: "pending stopping wins", connState: provider.CONNECTED, pending: sessionStateStopping, wantNext: sessionStateStopping, wantDone: true, wantRegister: true},
-		{name: "pending newer recovering is honoured", connState: provider.CONNECTED, pending: sessionStateRecovering, pendingGen: 100, wantNext: sessionStateRecovering, wantDone: true, wantRegister: true},
-		{name: "pending stale recovering is ignored", connState: provider.CONNECTED, pending: sessionStateRecovering, pendingGen: 0, wantRegister: true},
+		{name: "closed stops", connState: provider.CLOSED, wantNext: lifecycleStateStopping, wantDone: true, wantRegister: true},
+		{name: "disconnected stops", connState: provider.DISCONNECTED, wantNext: lifecycleStateStopping, wantDone: true, wantRegister: true},
+		{name: "connecting recovers", connState: provider.CONNECTING, wantNext: lifecycleStateRecovering, wantDone: true, wantRegister: true},
+		{name: "pending stopping wins", connState: provider.CONNECTED, pending: lifecycleStateStopping, wantNext: lifecycleStateStopping, wantDone: true, wantRegister: true},
+		{name: "pending newer recovering is honoured", connState: provider.CONNECTED, pending: lifecycleStateRecovering, pendingGen: 100, wantNext: lifecycleStateRecovering, wantDone: true, wantRegister: true},
+		{name: "pending stale recovering is ignored", connState: provider.CONNECTED, pending: lifecycleStateRecovering, pendingGen: 0, wantRegister: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			s := newTestSessionManager(context.Background(), tt.connState)
 			s.bd.ClientDisconnect.Store(tt.disconnect)
-			if tt.pending != sessionStateNone {
+			if tt.pending != lifecycleStateNone {
 				s.notify(tt.pending, tt.pendingGen)
 			}
 			registered := false
@@ -80,12 +80,12 @@ func Test_SessionManager_preflight(t *testing.T) {
 	t.Run("not connected resets recovery state", func(t *testing.T) {
 		s := newTestSessionManager(context.Background(), provider.CONNECTING)
 		s.recoveryAttempts = 3
-		s.lastRecoveryError = &sessionStateTransitionError{}
+		s.lastRecoveryError = &lifecycleStateTransitionError{}
 
 		next, done := s.preflight(nil)
 
 		assert.True(t, done)
-		assert.Equal(t, sessionStateRecovering, next)
+		assert.Equal(t, lifecycleStateRecovering, next)
 		assert.Zero(t, s.recoveryAttempts)
 		assert.Nil(t, s.lastRecoveryError)
 	})
@@ -116,7 +116,7 @@ func Test_SessionManager_waitForReconnect(t *testing.T) {
 		next, err := s.waitForReconnect("publisher", "")
 
 		assert.Nil(t, err)
-		assert.Equal(t, sessionStateStarting, next)
+		assert.Equal(t, lifecycleStateStarting, next)
 		assert.Equal(t, uint64(1), s.connectionGeneration)
 		assert.Equal(t, 1, s.recoveryAttempts)
 	})
@@ -129,7 +129,7 @@ func Test_SessionManager_waitForReconnect(t *testing.T) {
 		next, err := s.waitForReconnect("consumer", "q")
 
 		assert.Nil(t, err)
-		assert.Equal(t, sessionStateStopping, next)
+		assert.Equal(t, lifecycleStateStopping, next)
 	})
 
 	t.Run("stops on client disconnect", func(t *testing.T) {
@@ -139,31 +139,31 @@ func Test_SessionManager_waitForReconnect(t *testing.T) {
 		next, err := s.waitForReconnect("consumer", "q")
 
 		assert.Nil(t, err)
-		assert.Equal(t, sessionStateStopping, next)
+		assert.Equal(t, lifecycleStateStopping, next)
 	})
 
 	t.Run("pending stopping event stops", func(t *testing.T) {
 		s := newTestSessionManager(context.Background(), provider.CONNECTED)
-		s.notify(sessionStateStopping, 0)
+		s.notify(lifecycleStateStopping, 0)
 
 		next, err := s.waitForReconnect("consumer", "q")
 
 		assert.Nil(t, err)
-		assert.Equal(t, sessionStateStopping, next)
+		assert.Equal(t, lifecycleStateStopping, next)
 		assert.Zero(t, s.recoveryAttempts, "stopping is handled before counting an attempt")
 	})
 
 	t.Run("pending recovering event is dropped", func(t *testing.T) {
 		s := newTestSessionManager(context.Background(), provider.CONNECTED)
 		connectedAfterWait(s)
-		s.notify(sessionStateRecovering, 5)
+		s.notify(lifecycleStateRecovering, 5)
 
 		next, err := s.waitForReconnect("consumer", "q")
 
 		assert.Nil(t, err)
-		assert.Equal(t, sessionStateStarting, next)
+		assert.Equal(t, lifecycleStateStarting, next)
 		state, _ := s.takePendingEvent()
-		assert.Equal(t, sessionStateNone, state)
+		assert.Equal(t, lifecycleStateNone, state)
 	})
 
 	t.Run("attempts exhausted uses name and target", func(t *testing.T) {
@@ -173,7 +173,7 @@ func Test_SessionManager_waitForReconnect(t *testing.T) {
 		next, err := s.waitForReconnect("publisher", "")
 
 		require.NotNil(t, err)
-		assert.Equal(t, sessionStateStopping, next)
+		assert.Equal(t, lifecycleStateStopping, next)
 		assert.Equal(t, "publisher recovery attempts exhausted", err.msg)
 		assert.Equal(t, "publisher", err.name)
 		assert.Empty(t, err.target)
@@ -183,12 +183,12 @@ func Test_SessionManager_waitForReconnect(t *testing.T) {
 	t.Run("attempts exhausted returns last recovery error", func(t *testing.T) {
 		s := newTestSessionManager(context.Background(), provider.CONNECTED)
 		s.recoveryAttempts = maxRecoveryAttempts - 1
-		last := &sessionStateTransitionError{err: errors.New("boom"), name: "consumer", target: "q"}
+		last := &lifecycleStateTransitionError{err: errors.New("boom"), name: "consumer", target: "q"}
 		s.lastRecoveryError = last
 
 		next, err := s.waitForReconnect("consumer", "q")
 
-		assert.Equal(t, sessionStateStopping, next)
+		assert.Equal(t, lifecycleStateStopping, next)
 		assert.Same(t, last, err)
 	})
 
@@ -199,7 +199,7 @@ func Test_SessionManager_waitForReconnect(t *testing.T) {
 		next, err := s.waitForReconnect("consumer", "my-queue")
 
 		require.NotNil(t, err)
-		assert.Equal(t, sessionStateStopping, next)
+		assert.Equal(t, lifecycleStateStopping, next)
 		assert.Equal(t, "failed to recover broker connection", err.msg)
 		assert.Equal(t, "consumer", err.name)
 		assert.Equal(t, "my-queue", err.target)
@@ -212,7 +212,7 @@ func Test_SessionManager_waitForReconnect(t *testing.T) {
 		next, err := s.waitForReconnect("consumer", "q")
 
 		require.NotNil(t, err)
-		assert.Equal(t, sessionStateStopping, next)
+		assert.Equal(t, lifecycleStateStopping, next)
 	})
 
 	t.Run("connection closed while waiting stops", func(t *testing.T) {
@@ -225,6 +225,6 @@ func Test_SessionManager_waitForReconnect(t *testing.T) {
 		next, err := s.waitForReconnect("consumer", "q")
 
 		require.NotNil(t, err)
-		assert.Equal(t, sessionStateStopping, next)
+		assert.Equal(t, lifecycleStateStopping, next)
 	})
 }
