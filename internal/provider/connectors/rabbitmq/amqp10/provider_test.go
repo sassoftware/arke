@@ -23,6 +23,7 @@ import (
 	pb "github.com/sassoftware/arke/api"
 	"github.com/sassoftware/arke/internal/provider"
 	"github.com/sassoftware/arke/internal/provider/connectors/amqp"
+	rabbitstream "github.com/sassoftware/arke/internal/provider/connectors/rabbitmq/stream"
 	"github.com/sassoftware/arke/internal/util"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -628,6 +629,29 @@ func Test_amqp10provider_Ack(t *testing.T) {
 	assert.Equal(t, 1, deliveryCtx.acceptCalls)
 	_, exists := bd.ActiveMessages.Get("message-id")
 	assert.False(t, exists)
+}
+
+func Test_amqp10provider_AckStreamActiveMessage(t *testing.T) {
+	prov, ctx, bd := newAckTestProvider(t)
+	ackCalls := 0
+	bd.ActiveMessages.Add("stream-message-id", rabbitstream.ActiveMessage{
+		Ack: func() { ackCalls++ },
+	})
+
+	err := prov.Ack(ctx, "stream-message-id")
+
+	require.Nil(t, err)
+	assert.Equal(t, 1, ackCalls)
+}
+
+func Test_amqp10provider_AckInvalidStreamActiveMessage(t *testing.T) {
+	prov, ctx, bd := newAckTestProvider(t)
+	bd.ActiveMessages.Add("stream-message-id", rabbitstream.ActiveMessage{})
+
+	err := prov.Ack(ctx, "stream-message-id")
+
+	require.NotNil(t, err)
+	assert.Equal(t, "Invalid active delivery for message uuid stream-message-id", err.GetMessage())
 }
 
 func Test_amqp10provider_AckUnknownUUID(t *testing.T) {

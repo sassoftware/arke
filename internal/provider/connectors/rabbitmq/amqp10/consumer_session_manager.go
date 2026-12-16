@@ -7,6 +7,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
+	"strconv"
 	"sync"
 	"time"
 
@@ -39,8 +41,9 @@ type consumerSession struct {
 }
 
 type deliveryReleaseEvent struct {
-	message *goamqp.Message
-	err     error
+	deliveryTag    string
+	hasDeliveryTag bool
+	err            error
 }
 
 // ConsumerSessionManager runs one consumer on top of the shared SessionManager.
@@ -50,13 +53,12 @@ type ConsumerSessionManager struct {
 	messageCh       chan<- *pb.Message
 	session         *consumerSession
 	deliveryIndexMu sync.Mutex
-	// The broker release callback returns the original AMQP message object, not
-	// Arke's generated UUID. This reverse index maps that object back to the UUID
-	// in ActiveMessages without a full scan. AMQP MessageID is a separate,
-	// producer-supplied property and is not used for correlation.
-	deliveryUUIDByMessage map[*goamqp.Message]string
+	// The release callback and Receive can expose different Message pointers for
+	// one delivery. DeliveryTag is preserved by the client's message copy and
+	// uniquely identifies unsettled deliveries on this consumer link.
+	deliveryUUIDByTag map[string]string
 	// Releases can arrive before Receive's buffered delivery is registered.
-	releasedMessages map[*goamqp.Message]struct{}
+	releasedDeliveryTags map[string]struct{}
 }
 
 // activeDelivery lets consumer teardown remove only handles owned by one consumer.
@@ -115,6 +117,11 @@ func (s *ConsumerSessionManager) createConsumer(queueName string) (rabbitMQAMQP1
 		deliveryTimeoutBuffer = 256
 	}
 	deliveryTimeout := make(chan deliveryReleaseEvent, deliveryTimeoutBuffer)
+	conn := s.bd.connection()
+	if conn == nil {
+		// disconnect() clears the connection, so there is nothing to consume from.
+		return nil, deliveryTimeout, lifecycleStateStopping, nil
+	}
 	opts := &ramqp.ConsumerOptions{
 		ReceiverLinkName: linkName,
 		Id:               linkName,
@@ -122,15 +129,18 @@ func (s *ConsumerSessionManager) createConsumer(queueName string) (rabbitMQAMQP1
 		// Note that 0 means 256 credits, not unlimited as in amqp091
 		InitialCredits: s.source.GetPrefetchCount(),
 		SettleStrategy: ramqp.ExplicitSettle,
-		SingleActiveConsumerStateChanged: func(consumer *ramqp.Consumer, isActive bool) {
-			if s.source.GetSingleActiveConsumer() {
+	}
+	// The client rejects these callbacks for RabbitMQ versions before 4.3.
+	// Leave them unset on older or unknown versions so consumer creation remains
+	// compatible; timeout-release handling is available on 4.3 and later.
+	if rabbitMQSupportsDeliveryRelease(conn.Properties()) {
+		if s.source.GetSingleActiveConsumer() {
+			opts.SingleActiveConsumerStateChanged = func(consumer *ramqp.Consumer, isActive bool) {
 				queue, _ := consumer.GetQueue()
 				logger.Debugf("SAC state changed for consumerID %s on queue %s: active=%v", consumer.Id(), queue, isActive)
 			}
-		},
-		// RabbitMQ's OnDeliveryRelease option is supported from RabbitMQ 4.3.
-		// Do not backport this consumer configuration to RabbitMQ 4.0–4.2.
-		OnDeliveryRelease: func(deliveryCtx ramqp.IDeliveryContext, message *goamqp.Message) {
+		}
+		opts.OnDeliveryRelease = func(deliveryCtx ramqp.IDeliveryContext, message *goamqp.Message) {
 			// RabbitMQ has already released this delivery. Accepting the release
 			// unlocks the AMQP 1.0 consumer, allowing RabbitMQ to redeliver it.
 			err := deliveryCtx.Accept(context.Background())
@@ -139,16 +149,12 @@ func (s *ConsumerSessionManager) createConsumer(queueName string) (rabbitMQAMQP1
 				timeoutMessage += fmt.Sprintf("; failed to acknowledge released delivery: %v", err)
 			}
 			util.Logger.Warn(i18n.ClientAckError, timeoutMessage, s.bd.ClientIdentifier)
+			tag, hasTag := deliveryTagKey(message)
 			select {
-			case deliveryTimeout <- deliveryReleaseEvent{message: message, err: err}:
+			case deliveryTimeout <- deliveryReleaseEvent{deliveryTag: tag, hasDeliveryTag: hasTag, err: err}:
 			case <-s.ctx.Done():
 			}
-		},
-	}
-	conn := s.bd.connection()
-	if conn == nil {
-		// disconnect() clears the connection, so there is nothing to consume from.
-		return nil, deliveryTimeout, lifecycleStateStopping, nil
+		}
 	}
 	consumer, err := conn.NewConsumer(s.ctx, queueName, opts)
 	if err != nil {
@@ -174,6 +180,28 @@ func (s *ConsumerSessionManager) createConsumer(queueName string) (rabbitMQAMQP1
 		}
 	}
 	return consumer, deliveryTimeout, lifecycleStateNone, nil
+}
+
+var rabbitMQVersionPattern = regexp.MustCompile(`(\d+)\.(\d+)\.(\d+)`)
+
+func rabbitMQSupportsDeliveryRelease(properties map[string]any) bool {
+	version, ok := properties["version"].(string)
+	if !ok {
+		return false
+	}
+	parts := rabbitMQVersionPattern.FindStringSubmatch(version)
+	if len(parts) != 4 {
+		return false
+	}
+	major, err := strconv.Atoi(parts[1])
+	if err != nil {
+		return false
+	}
+	minor, err := strconv.Atoi(parts[2])
+	if err != nil {
+		return false
+	}
+	return major > 4 || (major == 4 && minor >= 3)
 }
 
 func (s *ConsumerSessionManager) startReceiving(consumer rabbitMQAMQP10ConsumerShim, queueName string, deliveryTimeout <-chan deliveryReleaseEvent) *consumerSession {
@@ -260,7 +288,7 @@ func (s *ConsumerSessionManager) consume(session *consumerSession) (lifecycleSta
 		case err := <-session.receiveErrors:
 			return s.recoverFromReceiveError(session, err), nil
 		case release := <-session.deliveryTimeout:
-			s.removeActiveDelivery(release.message, release.err == nil)
+			s.removeActiveDelivery(release.deliveryTag, release.hasDeliveryTag, release.err == nil)
 			if release.err != nil {
 				return s.recoverFromDeliveryReleaseSettlementError(session, release.err), nil
 			}
@@ -293,14 +321,11 @@ func (s *ConsumerSessionManager) deliver(session *consumerSession, delCtx ramqp.
 		case err := <-session.receiveErrors:
 			return s.recoverFromReceiveError(session, err), true
 		case release := <-session.deliveryTimeout:
-			s.removeActiveDelivery(release.message, release.err == nil)
+			s.removeActiveDelivery(release.deliveryTag, release.hasDeliveryTag, release.err == nil)
 			if release.err != nil {
 				return s.recoverFromDeliveryReleaseSettlementError(session, release.err), true
 			}
-			// The callback carries the same broker message instance as this delivery.
-			// Compare identity: MessageID may be absent or reused, and this does not
-			// inspect the message payload.
-			if delCtx.Message() == release.message {
+			if tag, ok := deliveryTagKey(delCtx.Message()); ok && release.hasDeliveryTag && tag == release.deliveryTag {
 				return lifecycleStateNone, false
 			}
 		case <-events:
@@ -337,36 +362,44 @@ func (s *ConsumerSessionManager) recoverFromDeliveryReleaseSettlementError(sessi
 	return lifecycleStateRecovering
 }
 
-func (s *ConsumerSessionManager) removeActiveDelivery(message *goamqp.Message, rememberUnregistered bool) {
-	if message == nil {
+func deliveryTagKey(message *goamqp.Message) (string, bool) {
+	if message == nil || message.DeliveryTag == nil {
+		return "", false
+	}
+	return string(message.DeliveryTag), true
+}
+
+func (s *ConsumerSessionManager) removeActiveDelivery(tag string, hasTag, rememberUnregistered bool) {
+	if !hasTag {
 		return
 	}
 
 	s.deliveryIndexMu.Lock()
 	defer s.deliveryIndexMu.Unlock()
 
-	// The broker callback gives us the same message object used by the delivery.
-	// Indexing that identity avoids scanning ActiveMessages and avoids relying on
-	// MessageID, which may be absent or reused.
-	uuid, ok := s.deliveryUUIDByMessage[message]
+	// The callback may receive a copy of the message, so use its delivery tag
+	// rather than pointer identity or the optional AMQP MessageID property.
+	uuid, ok := s.deliveryUUIDByTag[tag]
 	if !ok {
 		if rememberUnregistered {
-			if s.releasedMessages == nil {
-				s.releasedMessages = make(map[*goamqp.Message]struct{})
+			if s.releasedDeliveryTags == nil {
+				s.releasedDeliveryTags = make(map[string]struct{})
 			}
-			s.releasedMessages[message] = struct{}{}
+			s.releasedDeliveryTags[tag] = struct{}{}
 		}
 		return
 	}
 	value, ok := s.bd.ActiveMessages.Get(uuid)
 	if ok {
 		delivery, ok := value.(activeDelivery)
-		if ok && delivery.subscription == s && delivery.delivery != nil && delivery.delivery.Message() == message {
-			s.bd.ActiveMessages.DeleteIfEqual(uuid, delivery)
+		if ok && delivery.subscription == s && delivery.delivery != nil {
+			if deliveryTag, hasTag := deliveryTagKey(delivery.delivery.Message()); hasTag && deliveryTag == tag {
+				s.bd.ActiveMessages.DeleteIfEqual(uuid, delivery)
+			}
 		}
 	}
-	if s.deliveryUUIDByMessage[message] == uuid {
-		delete(s.deliveryUUIDByMessage, message)
+	if s.deliveryUUIDByTag[tag] == uuid {
+		delete(s.deliveryUUIDByTag, tag)
 	}
 }
 
@@ -374,10 +407,11 @@ func (s *ConsumerSessionManager) addActiveDelivery(uuid string, delivery activeD
 	s.deliveryIndexMu.Lock()
 	defer s.deliveryIndexMu.Unlock()
 	if delivery.delivery != nil {
-		message := delivery.delivery.Message()
-		if _, wasReleased := s.releasedMessages[message]; wasReleased {
-			delete(s.releasedMessages, message)
-			return false
+		if tag, hasTag := deliveryTagKey(delivery.delivery.Message()); hasTag {
+			if _, wasReleased := s.releasedDeliveryTags[tag]; wasReleased {
+				delete(s.releasedDeliveryTags, tag)
+				return false
+			}
 		}
 	}
 
@@ -385,9 +419,8 @@ func (s *ConsumerSessionManager) addActiveDelivery(uuid string, delivery activeD
 	// replaced before installing the new active delivery.
 	if value, ok := s.bd.ActiveMessages.Get(uuid); ok {
 		if previous, ok := value.(activeDelivery); ok && previous.subscription == s && previous.delivery != nil {
-			previousMessage := previous.delivery.Message()
-			if s.deliveryUUIDByMessage[previousMessage] == uuid {
-				delete(s.deliveryUUIDByMessage, previousMessage)
+			if previousTag, hasTag := deliveryTagKey(previous.delivery.Message()); hasTag && s.deliveryUUIDByTag[previousTag] == uuid {
+				delete(s.deliveryUUIDByTag, previousTag)
 			}
 		}
 	}
@@ -396,14 +429,12 @@ func (s *ConsumerSessionManager) addActiveDelivery(uuid string, delivery activeD
 	if delivery.delivery == nil {
 		return true
 	}
-	message := delivery.delivery.Message()
-	if message == nil {
-		return true
+	if tag, hasTag := deliveryTagKey(delivery.delivery.Message()); hasTag {
+		if s.deliveryUUIDByTag == nil {
+			s.deliveryUUIDByTag = make(map[string]string)
+		}
+		s.deliveryUUIDByTag[tag] = uuid
 	}
-	if s.deliveryUUIDByMessage == nil {
-		s.deliveryUUIDByMessage = make(map[*goamqp.Message]string)
-	}
-	s.deliveryUUIDByMessage[message] = uuid
 	return true
 }
 
@@ -412,9 +443,8 @@ func (s *ConsumerSessionManager) deleteActiveDelivery(uuid string, delivery acti
 	defer s.deliveryIndexMu.Unlock()
 
 	if delivery.delivery != nil {
-		message := delivery.delivery.Message()
-		if s.deliveryUUIDByMessage[message] == uuid {
-			delete(s.deliveryUUIDByMessage, message)
+		if tag, hasTag := deliveryTagKey(delivery.delivery.Message()); hasTag && s.deliveryUUIDByTag[tag] == uuid {
+			delete(s.deliveryUUIDByTag, tag)
 		}
 	}
 	s.bd.ActiveMessages.DeleteIfEqual(uuid, delivery)
@@ -442,8 +472,8 @@ func (s *ConsumerSessionManager) cleanupActiveDeliveries() {
 			s.bd.ActiveMessages.DeleteIfEqual(uuid, delivery)
 		}
 	}
-	s.deliveryUUIDByMessage = nil
-	s.releasedMessages = nil
+	s.deliveryUUIDByTag = nil
+	s.releasedDeliveryTags = nil
 }
 
 func (s *ConsumerSessionManager) recovering() (lifecycleState, *lifecycleStateTransitionError) {

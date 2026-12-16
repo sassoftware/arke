@@ -109,6 +109,67 @@ func newTestSubscription(t *testing.T, ctx context.Context, source *pb.Source, c
 	return &ConsumerSessionManager{ctx: ctx, source: source, bd: bd, messageCh: messageCh}
 }
 
+func Test_rabbitMQSupportsDeliveryRelease(t *testing.T) {
+	tests := []struct {
+		name       string
+		properties map[string]any
+		want       bool
+	}{
+		{name: "RabbitMQ 4.2", properties: map[string]any{"version": "4.2.99"}},
+		{name: "RabbitMQ 4.3", properties: map[string]any{"version": "4.3.0"}, want: true},
+		{name: "RabbitMQ 4.3 prerelease", properties: map[string]any{"version": "4.3.0-rc.1"}, want: true},
+		{name: "RabbitMQ 5", properties: map[string]any{"version": "5.0.0"}, want: true},
+		{name: "unknown version", properties: map[string]any{}},
+		{name: "invalid version", properties: map[string]any{"version": "unknown"}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			assert.Equal(t, test.want, rabbitMQSupportsDeliveryRelease(test.properties))
+		})
+	}
+}
+
+func Test_SubscriptionConsumerOptionsRespectBrokerVersion(t *testing.T) {
+	for _, test := range []struct {
+		name               string
+		version            string
+		wantRelease        bool
+		wantSACStateChange bool
+	}{
+		{name: "RabbitMQ 4.2", version: "4.2.0"},
+		{name: "RabbitMQ 4.3", version: "4.3.0", wantRelease: true, wantSACStateChange: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := context.Background()
+			consumer := &subscriptionConsumerStub{closeCalled: make(chan struct{}), receive: func(context.Context) (ramqp10.IDeliveryContext, error) { return nil, nil }}
+			connection := &rabbitMQAMQP10ConnectionMock{serverProperties: map[string]any{"version": test.version}}
+			var consumerOptions *ramqp10.ConsumerOptions
+			connection.On("NewConsumer", ctx, testBindingQueueName, mock.Anything).
+				Run(func(args mock.Arguments) {
+					var ok bool
+					consumerOptions, ok = args.Get(2).(*ramqp10.ConsumerOptions)
+					require.True(t, ok)
+				}).Return(consumer, nil).Once()
+			source := newTestQueueSource()
+			source.SingleActiveConsumer = true
+			subscription := &ConsumerSessionManager{
+				SessionManager: SessionManager{ctx: ctx, bd: &BrokerDetails{ClientIdentifier: testSubscriptionClient, Connection: connection}},
+				source:         source,
+			}
+
+			created, _, state, transitionErr := subscription.createConsumer(testBindingQueueName)
+
+			require.Nil(t, transitionErr)
+			assert.Same(t, consumer, created)
+			assert.Equal(t, lifecycleStateNone, state)
+			require.NotNil(t, consumerOptions)
+			assert.Equal(t, test.wantRelease, consumerOptions.OnDeliveryRelease != nil)
+			assert.Equal(t, test.wantSACStateChange, consumerOptions.SingleActiveConsumerStateChanged != nil)
+			connection.AssertExpectations(t)
+		})
+	}
+}
+
 // runStarted runs starting and running, then releases the session as the
 // Recovering or Stopping state would on entry.
 func runStarted(s *ConsumerSessionManager) (lifecycleState, *lifecycleStateTransitionError) {
@@ -184,7 +245,7 @@ func Test_SubscriptionOnDeliveryReleaseAcceptsAndSignalsTimeout(t *testing.T) {
 	require.NotNil(t, consumerOptions)
 	require.NotNil(t, consumerOptions.OnDeliveryRelease)
 	subscription.session = subscription.startReceiving(consumer, testBindingQueueName, deliveryTimeout)
-	releaseCtx := &subscriptionDeliveryStub{message: &amqp.Message{}}
+	releaseCtx := &subscriptionDeliveryStub{message: &amqp.Message{DeliveryTag: []byte("release-tag")}}
 
 	consumerOptions.OnDeliveryRelease(releaseCtx, releaseCtx.Message())
 
@@ -195,7 +256,8 @@ func Test_SubscriptionOnDeliveryReleaseAcceptsAndSignalsTimeout(t *testing.T) {
 	assert.Contains(t, output, testBindingQueueName)
 	select {
 	case release := <-deliveryTimeout:
-		assert.Same(t, releaseCtx.Message(), release.message)
+		assert.Equal(t, "release-tag", release.deliveryTag)
+		assert.True(t, release.hasDeliveryTag)
 		assert.NoError(t, release.err)
 	default:
 		t.Fatal("delivery release event was not queued")
@@ -226,10 +288,10 @@ func Test_SubscriptionDeliveryTimeoutOnlyRecoversWhenReleaseSettlementFails(t *t
 			SessionManager: SessionManager{ctx: ctx, bd: bd},
 			source:         newTestQueueSource(),
 		}
-		message := &amqp.Message{}
+		message := &amqp.Message{DeliveryTag: []byte("timed-out-tag")}
 		delivery := &subscriptionDeliveryStub{message: message}
 		subscription.addActiveDelivery("timed-out-message", activeDelivery{subscription: subscription, delivery: delivery})
-		otherMessage := &amqp.Message{}
+		otherMessage := &amqp.Message{DeliveryTag: []byte("other-tag")}
 		otherDelivery := &subscriptionDeliveryStub{message: otherMessage}
 		subscription.addActiveDelivery("other-message", activeDelivery{subscription: subscription, delivery: otherDelivery})
 		deliveryTimeout := make(chan deliveryReleaseEvent, 1)
@@ -246,7 +308,8 @@ func Test_SubscriptionDeliveryTimeoutOnlyRecoversWhenReleaseSettlementFails(t *t
 			result <- state
 		}()
 
-		deliveryTimeout <- deliveryReleaseEvent{message: message}
+		// The callback receives a message copy with the same delivery tag.
+		deliveryTimeout <- deliveryReleaseEvent{deliveryTag: "timed-out-tag", hasDeliveryTag: true}
 		require.Eventually(t, func() bool { return bd.ActiveMessages.Length() == 1 }, time.Second, time.Millisecond)
 		_, otherMessageStillActive := bd.ActiveMessages.Get("other-message")
 		assert.True(t, otherMessageStillActive)
@@ -273,7 +336,7 @@ func Test_SubscriptionDeliveryTimeoutOnlyRecoversWhenReleaseSettlementFails(t *t
 			SessionManager: SessionManager{ctx: ctx, bd: bd},
 			source:         newTestQueueSource(),
 		}
-		message := &amqp.Message{}
+		message := &amqp.Message{DeliveryTag: []byte("failed-release-tag")}
 		delivery := &subscriptionDeliveryStub{message: message}
 		subscription.addActiveDelivery("timed-out-message", activeDelivery{subscription: subscription, delivery: delivery})
 		deliveryTimeout := make(chan deliveryReleaseEvent, 1)
@@ -290,7 +353,7 @@ func Test_SubscriptionDeliveryTimeoutOnlyRecoversWhenReleaseSettlementFails(t *t
 			result <- state
 		}()
 
-		deliveryTimeout <- deliveryReleaseEvent{message: message, err: settlementErr}
+		deliveryTimeout <- deliveryReleaseEvent{deliveryTag: "failed-release-tag", hasDeliveryTag: true, err: settlementErr}
 		select {
 		case state := <-result:
 			assert.Equal(t, lifecycleStateRecovering, state)
@@ -314,12 +377,13 @@ func Test_SubscriptionDeliveryReleasedBeforeRegistrationIsNotForwarded(t *testin
 		SessionManager: SessionManager{ctx: ctx, bd: bd},
 		source:         newTestQueueSource(),
 	}
-	releasedMessage := &amqp.Message{Data: [][]byte{[]byte("already released")}}
-	releasedDelivery := &subscriptionDeliveryStub{message: releasedMessage}
-	nextMessage := &amqp.Message{Data: [][]byte{[]byte("next delivery")}}
+	// Receive returns a separate Message value for the same delivery tag.
+	receivedReleasedMessage := &amqp.Message{Data: [][]byte{[]byte("already released")}, DeliveryTag: []byte("released-tag")}
+	releasedDelivery := &subscriptionDeliveryStub{message: receivedReleasedMessage}
+	nextMessage := &amqp.Message{Data: [][]byte{[]byte("next delivery")}, DeliveryTag: []byte("next-tag")}
 	nextDelivery := &subscriptionDeliveryStub{message: nextMessage}
 	deliveryTimeout := make(chan deliveryReleaseEvent, 1)
-	deliveryTimeout <- deliveryReleaseEvent{message: releasedMessage}
+	deliveryTimeout <- deliveryReleaseEvent{deliveryTag: "released-tag", hasDeliveryTag: true}
 	session := &consumerSession{
 		startedAt:       time.Now(),
 		incoming:        make(chan ramqp10.IDeliveryContext, 2),
@@ -339,7 +403,7 @@ func Test_SubscriptionDeliveryReleasedBeforeRegistrationIsNotForwarded(t *testin
 	require.Eventually(t, func() bool {
 		subscription.deliveryIndexMu.Lock()
 		defer subscription.deliveryIndexMu.Unlock()
-		_, pending := subscription.releasedMessages[releasedMessage]
+		_, pending := subscription.releasedDeliveryTags["released-tag"]
 		return pending
 	}, time.Second, time.Millisecond)
 	session.incoming <- releasedDelivery
@@ -368,6 +432,56 @@ func Test_SubscriptionDeliveryReleasedBeforeRegistrationIsNotForwarded(t *testin
 		t.Fatal("consumer did not stop after the follow-up receive error")
 	}
 	subscription.cleanupActiveDeliveries()
+}
+
+func Test_SubscriptionDeliveryReleaseMatchesCopiedMessageByTag(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	bd := &BrokerDetails{ClientIdentifier: testSubscriptionClient, ActiveMessages: util.NewConcurrentMap()}
+	messageCh := make(chan *pb.Message)
+	subscription := &ConsumerSessionManager{
+		SessionManager: SessionManager{ctx: ctx, bd: bd},
+		source:         newTestQueueSource(),
+		messageCh:      messageCh,
+	}
+	tag := []byte{0, 1, 2, 255}
+	deliveryMessage := &amqp.Message{DeliveryTag: tag, Data: [][]byte{[]byte("timed out")}}
+	callbackMessage := &amqp.Message{DeliveryTag: append([]byte(nil), tag...), Data: [][]byte{[]byte("timed out")}}
+	delivery := &subscriptionDeliveryStub{message: deliveryMessage}
+	deliveryTimeout := make(chan deliveryReleaseEvent, 1)
+	session := &consumerSession{
+		receiveErrors:   make(chan error),
+		deliveryTimeout: deliveryTimeout,
+	}
+	result := make(chan struct {
+		state lifecycleState
+		leave bool
+	}, 1)
+	go func() {
+		state, leave := subscription.deliver(session, delivery, make(chan struct{}))
+		result <- struct {
+			state lifecycleState
+			leave bool
+		}{state: state, leave: leave}
+	}()
+
+	require.Eventually(t, func() bool { return bd.ActiveMessages.Length() == 1 }, time.Second, time.Millisecond)
+	assert.NotSame(t, deliveryMessage, callbackMessage)
+	deliveryTimeout <- deliveryReleaseEvent{deliveryTag: string(callbackMessage.DeliveryTag), hasDeliveryTag: true}
+
+	select {
+	case outcome := <-result:
+		assert.Equal(t, lifecycleStateNone, outcome.state)
+		assert.False(t, outcome.leave)
+	case <-time.After(time.Second):
+		t.Fatal("delivery did not stop forwarding after its release callback")
+	}
+	assert.Zero(t, bd.ActiveMessages.Length())
+	select {
+	case message := <-messageCh:
+		t.Fatalf("timed-out message was forwarded: %v", message)
+	default:
+	}
 }
 
 func Test_SubscriptionRecoveringAndStoppingReleaseSession(t *testing.T) {
