@@ -28,6 +28,8 @@ const consumerCloseTimeout = 5 * time.Second
 // every attach retry forever.
 var consumerStableDuration = 30 * time.Second
 
+var rabbitMQVersionPattern = regexp.MustCompile(`(\d+)\.(\d+)\.(\d+)`)
+
 // consumerSession owns a consumer and the worker goroutine receiving from it.
 type consumerSession struct {
 	consumer        rabbitMQAMQP10ConsumerShim
@@ -181,8 +183,6 @@ func (s *ConsumerSessionManager) createConsumer(queueName string) (rabbitMQAMQP1
 	}
 	return consumer, deliveryTimeout, lifecycleStateNone, nil
 }
-
-var rabbitMQVersionPattern = regexp.MustCompile(`(\d+)\.(\d+)\.(\d+)`)
 
 func rabbitMQSupportsDeliveryRelease(properties map[string]any) bool {
 	version, ok := properties["version"].(string)
