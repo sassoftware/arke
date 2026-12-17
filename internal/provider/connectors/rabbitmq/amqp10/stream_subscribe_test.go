@@ -374,8 +374,7 @@ func Test_AMQP10StreamSubscribePassesConsumerSettingsAndDeliversMessages(t *test
 	require.True(t, ok)
 	active, ok := value.(stream.ActiveMessage)
 	require.True(t, ok)
-	active.Ack()
-	assert.Equal(t, []storedStreamOffset{{streamName: "events", consumerName: "workers", offset: 42}}, streamConn.storedOffsets)
+	require.Nil(t, prov.Ack(ctx, message.GetUuid()))
 
 	request.handler(stream.Delivery{
 		Message:    stream.Message{Body: []byte("second event")},
@@ -383,6 +382,17 @@ func Test_AMQP10StreamSubscribePassesConsumerSettingsAndDeliversMessages(t *test
 		Offset:     43,
 	})
 	secondMessage := <-messages
+
+	const ackAttempts = 50
+	for attempt := 2; attempt <= ackAttempts; attempt++ {
+		ackErr := prov.Ack(ctx, message.GetUuid())
+		require.NotNil(t, ackErr, "ACK attempt %d", attempt)
+		assert.Equal(t, "No message with uuid "+message.GetUuid(), ackErr.GetMessage(), "ACK attempt %d", attempt)
+	}
+	// Simulate an overlapping ACK that looked up the delivery before the first ACK removed it.
+	active.Ack()
+	require.Equal(t, []storedStreamOffset{{streamName: "events", consumerName: "workers", offset: 42}}, streamConn.storedOffsets)
+
 	secondValue, ok := bd.ActiveMessages.Get(secondMessage.GetUuid())
 	require.True(t, ok)
 	secondActive, ok := secondValue.(stream.ActiveMessage)
