@@ -2204,7 +2204,6 @@ func TestNoConnectionShareSameClientName(t *testing.T) {
 }
 
 func TestConsumeNoAckReconnectConsume(t *testing.T) {
-	t.Skip("This test is flaky. Skipping for now.")
 	expectedMsgBodyUUID := uuid.New().String()
 
 	// Set up the consumer
@@ -2225,7 +2224,7 @@ func TestConsumeNoAckReconnectConsume(t *testing.T) {
 	source := &pb.Source{Name: "sas.test.proxy.TCNARC.Consumer-" + expectedMsgBodyUUID, Address: address, PrefetchCount: 5}
 	c := pb.NewConsumerClient(consumerConnection)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 
 	connConfig := connectConfig(t.Name())
 	connConfig.ClientName = "consumer1"
@@ -2276,7 +2275,7 @@ func TestConsumeNoAckReconnectConsume(t *testing.T) {
 	consumerConnection2 := connect()
 	c2 := pb.NewConsumerClient(consumerConnection2)
 
-	ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel2()
 	defer c2.Disconnect(ctx2, &pb.Empty{})
 	connConfig.ClientName = "consumer2"
@@ -2302,6 +2301,11 @@ func TestConsumeNoAckReconnectConsume(t *testing.T) {
 	ret := &pb.Consume{Msg: &pb.Consume_Ack{Ack: &pb.MessageConsumed{Uuid: resp2.GetMsg().GetUuid()}}}
 	err = stream2.Send(ret)
 	assert.Nil(t, err)
+	ackResponse, err := stream2.Recv()
+	assert.Nil(t, err)
+	if assert.NotNil(t, ackResponse) {
+		assert.True(t, ackResponse.GetConsumedResponse().GetSuccess())
+	}
 
 	assert.Equal(t, msgBody, msgBody2)
 }

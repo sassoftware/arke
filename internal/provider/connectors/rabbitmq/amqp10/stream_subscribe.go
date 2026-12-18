@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"sync"
 
 	pb "github.com/sassoftware/arke/api"
 	"github.com/sassoftware/arke/i18n"
@@ -114,19 +115,24 @@ func streamMessageHandler(ctx context.Context, bd *BrokerDetails, source *pb.Sou
 			return
 		}
 
+		var settlementOnce sync.Once
 		active := stream.ActiveMessage{
 			Ack: func() {
-				activeDeliveries.delete(messageUUID)
-				latch.Decrement()
-				util.Logger.Tracef("Ack of message(%s) on stream %s%s with offset %d", messageUUID, delivery.StreamName, consumerGroup, delivery.Offset)
-				if err := streamConn.StoreOffset(source.GetName(), consumerName, delivery.Offset); err != nil {
-					util.Logger.Debugf("Ack of message(%s) on stream %s%s failed: %s", messageUUID, delivery.StreamName, consumerGroup, err.Error())
-				}
+				settlementOnce.Do(func() {
+					activeDeliveries.delete(messageUUID)
+					latch.Decrement()
+					util.Logger.Tracef("Ack of message(%s) on stream %s%s with offset %d", messageUUID, delivery.StreamName, consumerGroup, delivery.Offset)
+					if err := streamConn.StoreOffset(source.GetName(), consumerName, delivery.Offset); err != nil {
+						util.Logger.Debugf("Ack of message(%s) on stream %s%s failed: %s", messageUUID, delivery.StreamName, consumerGroup, err.Error())
+					}
+				})
 			},
 			Nack: func() {
-				activeDeliveries.delete(messageUUID)
-				util.Logger.Tracef("Nack of message(%s) on stream %s%s with offset %d", messageUUID, delivery.StreamName, consumerGroup, delivery.Offset)
-				latch.Decrement()
+				settlementOnce.Do(func() {
+					activeDeliveries.delete(messageUUID)
+					util.Logger.Tracef("Nack of message(%s) on stream %s%s with offset %d", messageUUID, delivery.StreamName, consumerGroup, delivery.Offset)
+					latch.Decrement()
+				})
 			},
 		}
 		if !activeDeliveries.add(messageUUID, active) {
