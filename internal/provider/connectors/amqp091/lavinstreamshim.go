@@ -9,6 +9,8 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"reflect"
 	"strconv"
 	"strings"
@@ -108,9 +110,15 @@ func newLavinStreamConnection(bd *BrokerDetails) streamConnectionShim {
 	if tenant == "" {
 		tenant = "/"
 	}
-	connStr := fmt.Sprintf("%s://%s:%s@%s:%d/%s", scheme,
-		cf.GetCredentials().GetUsername(), cf.GetCredentials().GetPassword(),
-		cf.GetHost(), cf.GetPort(), tenant)
+	// Build with net/url so credentials and vhost are escaped: a password
+	// containing @ : / # or a vhost such as "my/vhost" must survive parsing.
+	u := url.URL{
+		Scheme: scheme,
+		User:   url.UserPassword(cf.GetCredentials().GetUsername(), cf.GetCredentials().GetPassword()),
+		Host:   net.JoinHostPort(cf.GetHost(), strconv.Itoa(int(cf.GetPort()))),
+		Path:   "/" + tenant,
+	}
+	connStr := u.String()
 	return &lavinStreamConnection{
 		connStr:          connStr,
 		tlsCfg:           bd.tlsConfig,
@@ -142,19 +150,23 @@ func (c *lavinStreamConnection) Close() error {
 	c.conn = nil
 	c.mu.Unlock()
 
-	// offsetCh is guarded by offsetMu, not mu; dropOffsetChannel takes
-	// offsetMu and waits out any in-flight offset store. Taking mu first
-	// and offsetMu second would invert the lock order offsetChannel uses.
-	c.dropOffsetChannel()
+	// Tear the AMQP connection down before waiting on offset I/O: a basic.get
+	// stuck on a slow broker is unblocked by connection shutdown, so Close()
+	// must not queue behind it.
+	var closeErr error
+	if conn != nil {
+		closeErr = conn.Close()
+	}
 	for _, pool := range publishers {
 		for _, pub := range pool {
 			_ = pub.ch.Close()
 		}
 	}
-	if conn == nil {
-		return nil
-	}
-	return conn.Close()
+	// offsetCh is guarded by offsetMu, not mu; dropOffsetChannel takes
+	// offsetMu and waits out any in-flight offset store. Taking mu first
+	// and offsetMu second would invert the lock order offsetChannel uses.
+	c.dropOffsetChannel()
+	return closeErr
 }
 
 func (c *lavinStreamConnection) IsClosed() bool {
@@ -364,6 +376,10 @@ func (c *lavinStreamConnection) NewConsumer(streamName string, consumerName stri
 	if err != nil {
 		return nil, err
 	}
+	// The monotonic ack guard only orders acks within one live consumer.
+	// A new subscription may deliberately rewind, so start it fresh: the
+	// durable offset record is the source of truth at subscribe time.
+	c.resetAckGuard(streamName, consumerName)
 
 	ch, err := c.channel()
 	if err != nil {
@@ -702,7 +718,7 @@ func (c *lavinStreamConnection) GetConsumerOffset(streamName string, consumerNam
 	// value back (max-length 1 drop-head keeps exactly one copy), and ack
 	// only once the replacement is confirmed. A failed restore therefore
 	// leaves the durable record intact instead of silently emptying it.
-	delivery, ok, err := ch.Get(queue, false)
+	delivery, ok, err := c.getMessage(ch, queue)
 	if err != nil {
 		return 0, err
 	}
@@ -741,6 +757,59 @@ func (c *lavinStreamConnection) GetConsumerOffset(streamName string, consumerNam
 	}
 	c.offsetMu.Unlock()
 	return offset, nil
+}
+
+// getMessage bounds a basic.get, which amqp091-go offers only without a
+// context. A get that has not answered within lavinConfirmTimeout leaves the
+// channel wedged, so the offset channel is dropped and the pending RPC fails
+// instead of stalling subscription setup and every concurrent offset store.
+func (c *lavinStreamConnection) getMessage(ch *amqp.Channel, queue string) (amqp.Delivery, bool, error) {
+	return getBounded(lavinConfirmTimeout,
+		func() (amqp.Delivery, bool, error) { return ch.Get(queue, false) },
+		func() { c.discardOffsetChannel(ch) })
+}
+
+func getBounded(timeout time.Duration, get func() (amqp.Delivery, bool, error), onTimeout func()) (amqp.Delivery, bool, error) {
+	type getResult struct {
+		delivery amqp.Delivery
+		ok       bool
+		err      error
+	}
+	// Buffered so the goroutine never leaks when the timer wins the race.
+	resultCh := make(chan getResult, 1)
+	go func() {
+		d, ok, err := get()
+		resultCh <- getResult{delivery: d, ok: ok, err: err}
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case r := <-resultCh:
+		return r.delivery, r.ok, r.err
+	case <-timer.C:
+		onTimeout()
+		return amqp.Delivery{}, false, errors.New("offset read timed out")
+	}
+}
+
+// resetAckGuard drops the per-queue monotonic ack guard so a newly started
+// consumer can store offsets below the previous consumer's high water mark.
+func (c *lavinStreamConnection) resetAckGuard(streamName string, consumerName string) {
+	c.offsetMu.Lock()
+	delete(c.offsetMax, lavinOffsetQueueName(streamName, consumerName))
+	c.offsetMu.Unlock()
+}
+
+// discardOffsetChannel forgets the offset channel and closes it, so a pending
+// RPC on it fails. The broker requeues the unacked delivery it was holding.
+// The caller holds offsetIOMu, so only offsetMu is taken here.
+func (c *lavinStreamConnection) discardOffsetChannel(ch *amqp.Channel) {
+	c.offsetMu.Lock()
+	if c.offsetCh == ch {
+		c.offsetCh = nil
+	}
+	c.offsetMu.Unlock()
+	_ = ch.Close()
 }
 
 func (c *lavinStreamConnection) GetStreamOffset(streamName string) (int64, error) {

@@ -29,6 +29,9 @@ import (
 type streamConnectionMock struct {
 	mock.Mock
 	blockConnect time.Duration
+	// handlerOut, when set, takes the handler instead of calling it, so a
+	// test can deliver messages and advance the consumer offset itself.
+	handlerOut chan stream.MessagesHandler
 }
 
 func (m *streamConnectionMock) Connect() error {
@@ -65,13 +68,17 @@ func (m *streamConnectionMock) PutPublisher(confirm bool, _ streamPublisherShim)
 func (m *streamConnectionMock) NewConsumer(streamName string, consumerName string, offset string, prefetch int,
 	handler stream.MessagesHandler, singleActive bool) (streamConsumerShim, error) {
 	args := m.Called(streamName, consumerName, offset, prefetch, handler, singleActive)
-	addr := stockAddress()
-	addr.Name = streamName
-	cCtx := stockStreamConsumerContext()
-	sMsg := stockAmqp10Message(stockMessage(addr))
-	handler(cCtx, &sMsg)
-	// Wait for handler() to send the message back
-	time.Sleep(500 * time.Millisecond)
+	if m.handlerOut != nil {
+		m.handlerOut <- handler
+	} else {
+		addr := stockAddress()
+		addr.Name = streamName
+		cCtx := stockStreamConsumerContext()
+		sMsg := stockAmqp10Message(stockMessage(addr))
+		handler(cCtx, &sMsg)
+		// Wait for handler() to send the message back
+		time.Sleep(500 * time.Millisecond)
+	}
 	ret := args.Get(0)
 	if ret == nil {
 		return nil, args.Error(1)
@@ -1515,4 +1522,91 @@ func Test_SourceStats_concurrentWithStreamConnect(t *testing.T) {
 	assert.Nil(t, <-subscribeDone)
 	<-statsDone
 	assert.False(t, guard.usedBeforeConnect.Load())
+}
+
+// A stream ack stores the offset of the acknowledged message, not the
+// consumer's current offset, which advances with every newer delivery (the
+// LavinMQ shim advances a single stand-in consumer per delivery). Storing the
+// newer offset skips messages the client never acked.
+func Test_StreamAckStoresDeliveryOffset(t *testing.T) {
+	prov := NewAMQP091Provider().(*amqp091provider)
+
+	origNewAmqpConn091 := NewAmqpConn091
+	origNewStreamConn := NewStreamConn
+	origGetClientIdentifier := GetClientIdentifier
+	GetClientIdentifier = func(context.Context) (string, error) {
+		return "1234", nil
+	}
+	defer func() {
+		GetClientIdentifier = origGetClientIdentifier
+		NewAmqpConn091 = origNewAmqpConn091
+		NewStreamConn = origNewStreamConn
+	}()
+
+	address := stockAddress()
+	address.Type = pb.Address_STREAM
+	src := &pb.Source{Name: testSrcName,
+		Address:       address,
+		Options:       map[string]string{offsetOption: "0"},
+		Type:          pb.Source_STREAM,
+		PrefetchCount: 4}
+
+	amock := &amqpConnectionMock{}
+	amock.On("Connect").Return(nil)
+	amock.On("IsClosed").Return(false)
+	amock.On("Close").Return(nil)
+	amock.On("NotifyClose").Return(make(chan amqp091Error))
+	NewAmqpConn091 = func(string, string, *tls.Config) amqp091ConnectionShim {
+		return amock
+	}
+
+	cmock := &amqpChannelMock{}
+	cmock.On("Close").Return(nil)
+	amock.On("NewChannel", false).Return(cmock, nil)
+
+	pmock := &streamConsumerMock{}
+	pmock.On("Close").Return(nil)
+
+	handlerOut := make(chan stream.MessagesHandler, 1)
+	smock := &streamConnectionMock{handlerOut: handlerOut}
+	smock.On("Connect").Return(nil)
+	smock.On("IsClosed").Return(false)
+	smock.On("DeclareStream").Return(nil)
+	smock.On("NewConsumer", src.GetName(), src.GetName(), "0", int(src.GetPrefetchCount()), mock.Anything, false).Return(pmock, nil)
+	NewStreamConn = func(string, string, *tls.Config) streamConnectionShim {
+		return smock
+	}
+
+	bd := &BrokerDetails{ClientIdentifier: "1234", Connection: amock, activeMessages: util.NewConcurrentMap()}
+	mc := make(chan *pb.Message, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan *pb.Error, 1)
+	go func() { done <- prov.streamSubscribe(ctx, bd, src, mc) }()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	var handler stream.MessagesHandler
+	select {
+	case handler = <-handlerOut:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stream handler was not registered")
+	}
+
+	consumer := newLavinStreamConsumer()
+	setStreamConsumerOffset(consumer, 5)
+	handler(stream.ConsumerContext{Consumer: consumer},
+		&amqp.Message{Data: [][]byte{[]byte("x")}, ApplicationProperties: map[string]any{}})
+	msg := <-mc
+	// A newer delivery advances the consumer offset before the client acks.
+	setStreamConsumerOffset(consumer, 9)
+
+	smock.On("StoreOffset", src.GetName(), src.GetName(), int64(5)).Return(nil).Once()
+	stm, ok := bd.activeMessages.Get(msg.GetUuid())
+	if !assert.True(t, ok, "delivered message must be tracked as active") {
+		return
+	}
+	stm.(streamMessage).Ack()
+	smock.AssertExpectations(t)
 }

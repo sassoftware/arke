@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
 	streamamqp "github.com/rabbitmq/rabbitmq-stream-go-client/pkg/amqp"
@@ -253,4 +254,66 @@ func TestAddReceivedTimestampHeader(t *testing.T) {
 func TestFromAmqpMessageKeepsHeaders(t *testing.T) {
 	msg := fromAmqpMessage(amqp.Delivery{Body: []byte("x"), Headers: amqp.Table{"a": "b"}})
 	assert.Equal(t, "b", msg.Headers["a"])
+}
+
+func TestLavinStreamConnectionEscapesURI(t *testing.T) {
+	tests := []struct{ name, tenant, wantVhost string }{
+		{"vhost with slash", "my/vhost", "my/vhost"},
+		{"default vhost", "", "/"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			bd := &BrokerDetails{connectionConfig: &pb.ConnectionConfiguration{
+				Host:   "broker.example.com",
+				Port:   5672,
+				Tenant: tt.tenant,
+				Credentials: &pb.Credentials{
+					Username: "us er",
+					Password: "p@ss:word/#?",
+				},
+			}}
+			conn := newLavinStreamConnection(bd).(*lavinStreamConnection)
+			uri, err := amqp.ParseURI(conn.connStr)
+			require.NoError(t, err)
+			assert.Equal(t, "amqp", uri.Scheme)
+			assert.Equal(t, "broker.example.com", uri.Host)
+			assert.Equal(t, 5672, uri.Port)
+			assert.Equal(t, "us er", uri.Username)
+			assert.Equal(t, "p@ss:word/#?", uri.Password)
+			assert.Equal(t, tt.wantVhost, uri.Vhost)
+		})
+	}
+}
+
+// A new subscription may rewind, so the ack guard must not survive it.
+func TestLavinNewSubscriptionClearsAckGuard(t *testing.T) {
+	conn := &lavinStreamConnection{offsetMax: map[string]int64{}}
+	queue := lavinOffsetQueueName("s", "c")
+	conn.offsetMax[queue] = 100
+	conn.resetAckGuard("s", "c")
+	assert.NotContains(t, conn.offsetMax, queue)
+}
+
+func TestGetBounded(t *testing.T) {
+	want := amqp.Delivery{Body: []byte("7")}
+	got, ok, err := getBounded(time.Second,
+		func() (amqp.Delivery, bool, error) { return want, true, nil },
+		func() { t.Fatal("onTimeout must not run when the get answers") })
+	require.NoError(t, err)
+	assert.True(t, ok)
+	assert.Equal(t, want, got)
+
+	blocked := make(chan struct{})
+	defer close(blocked)
+	dropped := make(chan struct{}, 1)
+	_, _, err = getBounded(10*time.Millisecond,
+		func() (amqp.Delivery, bool, error) { <-blocked; return amqp.Delivery{}, false, nil },
+		func() { dropped <- struct{}{} })
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "timed out")
+	select {
+	case <-dropped:
+	default:
+		t.Fatal("onTimeout must run when the get does not answer")
+	}
 }

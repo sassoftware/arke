@@ -1345,8 +1345,12 @@ func (prov *amqp091provider) streamSubscribe(ctx context.Context, bd *BrokerDeta
 
 	handleMessages := func(ctx stream.ConsumerContext, message *amqp.Message) {
 		messageUUID := util.GenUUID()
+		// Capture the offset of this delivery: the consumer's current offset
+		// advances with every delivery, so reading it again at ack time would
+		// store the offset of a newer message and skip unprocessed ones.
+		offsetAtDelivery := ctx.Consumer.GetOffset()
 		hdrs := fromStreamHeaders(message.ApplicationProperties)
-		hdrs[streamOffsetHeaderName] = strconv.FormatInt(ctx.Consumer.GetOffset(), 10)
+		hdrs[streamOffsetHeaderName] = strconv.FormatInt(offsetAtDelivery, 10)
 
 		addTimeStampHeader(hdrs)
 
@@ -1382,17 +1386,16 @@ func (prov *amqp091provider) streamSubscribe(ctx context.Context, bd *BrokerDeta
 		stm.Ack = func() {
 			latch.Decrement()
 			if ctx.Consumer != nil {
-				consumerOffset := ctx.Consumer.GetOffset()
-				util.Logger.Tracef("Ack of message(%s) on stream %s%s with offset %d", messageUUID, ctx.Consumer.GetStreamName(), consumerGroup, consumerOffset)
+				util.Logger.Tracef("Ack of message(%s) on stream %s%s with offset %d", messageUUID, ctx.Consumer.GetStreamName(), consumerGroup, offsetAtDelivery)
 
-				offsetErr := conn.StoreOffset(source.GetName(), consumerName, consumerOffset)
+				offsetErr := conn.StoreOffset(source.GetName(), consumerName, offsetAtDelivery)
 				if offsetErr != nil {
 					util.Logger.Debugf("Ack of message(%s) on stream %s%s failed : %s", messageUUID, ctx.Consumer.GetStreamName(), consumerGroup, offsetErr.Error())
 				}
 			}
 		}
 		stm.Nack = func() {
-			util.Logger.Tracef("Nack of message(%s) on stream %s%s with offset %d", messageUUID, ctx.Consumer.GetStreamName(), consumerGroup, ctx.Consumer.GetOffset())
+			util.Logger.Tracef("Nack of message(%s) on stream %s%s with offset %d", messageUUID, ctx.Consumer.GetStreamName(), consumerGroup, offsetAtDelivery)
 			latch.Decrement()
 		}
 
@@ -1844,6 +1847,7 @@ func (bd *BrokerDetails) updateCurrentOffsetStat(source *pb.Source, stats *pb.So
 	}
 	conn := bd.streamConnection()
 	if conn == nil {
+		stats.Error = &pb.Error{Message: errMsgConnectionClosed}
 		return
 	}
 	// Ignore the error here, we will get an error if we have never stored
@@ -1855,6 +1859,7 @@ func (bd *BrokerDetails) updateCurrentOffsetStat(source *pb.Source, stats *pb.So
 func (bd *BrokerDetails) updateStreamOffsetStat(source *pb.Source, stats *pb.SourceStats) {
 	conn := bd.streamConnection()
 	if conn == nil {
+		stats.Error = &pb.Error{Message: errMsgConnectionClosed}
 		return
 	}
 	streamOffset, err := conn.GetStreamOffset(source.GetName())
