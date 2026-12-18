@@ -19,3 +19,4 @@ coverage/
 gitleaks
 .DS_Store
 tools/anarkey/logs
+*.md
