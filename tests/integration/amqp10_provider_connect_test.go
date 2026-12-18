@@ -200,6 +200,37 @@ func Test_AMQP10ProviderSubscribe(t *testing.T) {
 	assert.False(t, f.prov.ClientExists(f.clientID), "client should not exist after disconnect")
 }
 
+func Test_AMQP10ProviderAck(t *testing.T) {
+	f := newAMQP10SubscribeFixture(t, 30*time.Second)
+	f.publishWhenRouted("ack")
+	message := f.expectMessage("ack", 15*time.Second)
+
+	require.Nil(t, f.prov.Ack(f.ctx, message.GetUuid()))
+
+	var messageCount int
+	var queueErr error
+	require.Eventually(t, func() bool {
+		data, status, err := f.managementRequest(http.MethodGet, queueManagementPath(f.vhost, amqp.SourceName(f.source)), nil)
+		if err != nil {
+			queueErr = err
+			return false
+		}
+		if status != http.StatusOK {
+			queueErr = fmt.Errorf("management API GET queue returned %d", status)
+			return false
+		}
+		var queue struct {
+			Messages int `json:"messages"`
+		}
+		if err := json.Unmarshal(data, &queue); err != nil {
+			queueErr = err
+			return false
+		}
+		messageCount = queue.Messages
+		return messageCount == 0
+	}, 10*time.Second, 100*time.Millisecond, "acknowledged message remains in RabbitMQ queue (%d messages; last error: %v)", messageCount, queueErr)
+}
+
 func Test_AMQP10ProviderSubscribeRecoversFromBrokerClose(t *testing.T) {
 	f := newAMQP10SubscribeFixture(t, 90*time.Second)
 	f.publishWhenRouted("before-drop")
@@ -364,18 +395,18 @@ func (f *amqp10SubscribeFixture) publishWhenRouted(payload string) {
 		15*time.Second, 200*time.Millisecond, "message %q was never routed to the queue", payload)
 }
 
-func (f *amqp10SubscribeFixture) expectMessage(payload string, timeout time.Duration, redelivered ...string) {
+func (f *amqp10SubscribeFixture) expectMessage(payload string, timeout time.Duration, redelivered ...string) *pb.Message {
 	f.t.Helper()
 	deadline := time.After(timeout)
 	for {
 		select {
 		case msg := <-f.messages:
-			// Ack is not implemented yet, so the broker redelivers unacked messages.
+			// The broker may redeliver earlier unacknowledged messages after reconnect.
 			if slices.Contains(redelivered, string(msg.GetBody())) {
 				continue
 			}
 			require.Equal(f.t, payload, string(msg.GetBody()))
-			return
+			return msg
 		case err := <-f.subscribeDone:
 			f.t.Fatalf("Subscribe returned before %q was delivered: %v", payload, err)
 		case <-deadline:

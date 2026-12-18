@@ -90,23 +90,23 @@ func (bd *BrokerDetails) watchConnection() {
 
 			switch to := change.To.(type) {
 			case *rabbitmqamqp.StateOpen:
-				// Sessions in Recovering wait for CONNECTED themselves.
+				// Consumer managers in Recovering wait for CONNECTED themselves.
 				bd.setConnectionState(provider.CONNECTED)
 			case *rabbitmqamqp.StateReconnecting:
 				generation := bd.setConnectionState(provider.CONNECTING)
-				bd.notifySessionManagers(sessionStateRecovering, generation)
+				bd.notifySessionManagers(lifecycleStateRecovering, generation)
 			case *rabbitmqamqp.StateClosed:
 				if isRecoverableClose(to.GetError()) {
 					generation := bd.setConnectionState(provider.CONNECTING)
-					bd.notifySessionManagers(sessionStateRecovering, generation)
+					bd.notifySessionManagers(lifecycleStateRecovering, generation)
 					continue
 				}
 				bd.setConnectionState(provider.CLOSED)
-				bd.notifySessionManagers(sessionStateStopping, 0)
+				bd.notifySessionManagers(lifecycleStateStopping, 0)
 				return
 			case *rabbitmqamqp.StateClosing:
 				bd.setConnectionState(provider.CLOSED)
-				bd.notifySessionManagers(sessionStateStopping, 0)
+				bd.notifySessionManagers(lifecycleStateStopping, 0)
 				return
 			}
 		}
@@ -146,13 +146,13 @@ func (bd *BrokerDetails) subscribe(ctx context.Context, source *pb.Source, mc ch
 		SessionManager: SessionManager{
 			ctx:   ctx,
 			bd:    bd,
-			state: newSessionStateMachine(),
+			state: newLifecycleStateMachine(),
 		},
 		source:    source,
 		messageCh: mc,
 	}
 	s.configureStateTransitions()
-	err := s.state.transitionState(sessionStateStarting)
+	err := s.state.transitionState(lifecycleStateStarting)
 	if err != nil {
 		util.Logger.Debugf("failed to initialize subscription state to starting: %v", err)
 		return err
@@ -161,7 +161,7 @@ func (bd *BrokerDetails) subscribe(ctx context.Context, source *pb.Source, mc ch
 }
 
 // notifySessionManagers forwards a connection state change to every session manager.
-func (bd *BrokerDetails) notifySessionManagers(newState sessionState, generation uint64) {
+func (bd *BrokerDetails) notifySessionManagers(newState lifecycleState, generation uint64) {
 	if bd.consumerSessionManagers == nil {
 		return
 	}
@@ -205,7 +205,7 @@ func (bd *BrokerDetails) disconnect() {
 	if state := bd.State.Load(); bd.Connection == nil && (state == provider.DISCONNECTED || state == provider.CLOSED) {
 		return
 	}
-	bd.notifySessionManagers(sessionStateStopping, 0)
+	bd.notifySessionManagers(lifecycleStateStopping, 0)
 
 	bd.ClientDisconnect.Store(true)
 

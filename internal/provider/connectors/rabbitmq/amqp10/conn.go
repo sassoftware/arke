@@ -27,6 +27,7 @@ type rabbitMQAMQP10ConnectionShim interface {
 	WatchConnection(ch chan *ramqp.StateChanged) error
 	IsClosed() bool
 	State() int
+	Properties() map[string]any
 	DeclareExchange(context.Context, ramqp.IExchangeSpecification) (*ramqp.AmqpExchangeInfo, error)
 	DeclareQueue(context.Context, ramqp.IQueueSpecification) (*ramqp.AmqpQueueInfo, error)
 	DeclareBind(context.Context, ramqp.IBindingSpecification) (string, error)
@@ -90,6 +91,14 @@ func (a *rabbitMQAMQP10Connection) State() int {
 		return provider.DISCONNECTED
 	}
 	return providerStateFromLifecycle(a.connection.State())
+}
+
+// Properties returns the broker properties negotiated by the AMQP connection.
+func (a *rabbitMQAMQP10Connection) Properties() map[string]any {
+	if a.connection == nil {
+		return nil
+	}
+	return a.connection.Properties()
 }
 
 func providerStateFromLifecycle(state ramqp.ILifeCycleState) int {

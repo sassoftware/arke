@@ -313,7 +313,7 @@ func Test_BrokerDetails_watchConnection(t *testing.T) {
 			return state == provider.CONNECTED && generation == 1
 		}, time.Second, 10*time.Millisecond)
 		event, _ := sub.takePendingEvent()
-		assert.Equal(t, sessionStateRecovering, event)
+		assert.Equal(t, lifecycleStateRecovering, event)
 		select {
 		case <-done:
 			t.Fatal("watcher exited on a recoverable close")
@@ -338,7 +338,7 @@ func Test_BrokerDetails_watchConnection(t *testing.T) {
 
 				assert.Equal(t, uint32(provider.CLOSED), bd.State.Load())
 				event, _ := sub.takePendingEvent()
-				assert.Equal(t, sessionStateStopping, event)
+				assert.Equal(t, lifecycleStateStopping, event)
 			})
 		}
 	})
@@ -382,10 +382,10 @@ func Test_BrokerDetails_notifySessionManagers(t *testing.T) {
 	subscriptions.Add("nil", nil)
 	bd := &BrokerDetails{consumerSessionManagers: subscriptions}
 
-	bd.notifySessionManagers(sessionStateStopping, 0)
+	bd.notifySessionManagers(lifecycleStateStopping, 0)
 
 	firstEvent, _ := first.takePendingEvent()
 	secondEvent, _ := second.takePendingEvent()
-	assert.Equal(t, sessionStateStopping, firstEvent)
-	assert.Equal(t, sessionStateStopping, secondEvent)
+	assert.Equal(t, lifecycleStateStopping, firstEvent)
+	assert.Equal(t, lifecycleStateStopping, secondEvent)
 }
