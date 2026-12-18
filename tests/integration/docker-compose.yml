@@ -19,7 +19,7 @@ services:
       - ARKE_RATE_LIMIT_BUCKET_SIZE=20
       - ARKE_RATE_LIMIT_REFILL_SECONDS=10
       - ARKE_RATE_LIMIT_MAX_AGE_STALE_CLIENTS=600
-      - ARKE_RATE_LIMIT_DEBUG_METHODS=true
+      - ARKE_LOG_DEBUG_LIMIT_METHODS=true
       - GOCOVERDIR=/coverage/integration
     volumes:
       - ./certs:/certs

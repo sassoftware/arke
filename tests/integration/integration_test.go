@@ -90,9 +90,25 @@ func GetMapInt(vars map[string]string, varname string) (val int, ok bool, err er
 	return val, true, nil
 }
 
-// GetEnvMap returns a map of env vars from either the docker-compose.yml file if present
-// or os.Environ()
+// allSet reports whether every named environment variable is set.
+func allSet(names ...string) bool {
+	for _, name := range names {
+		if _, ok := os.LookupEnv(name); !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// GetEnvMap returns a map of env vars from the process environment when all
+// rate limit settings are set there, otherwise from docker-compose.yml if
+// present, otherwise os.Environ()
 func GetEnvMap(t *testing.T, composeFile string) map[string]string {
+	if allSet("ARKE_RATE_LIMIT_ENFORCED", "ARKE_RATE_LIMIT_BUCKET_SIZE",
+		"ARKE_RATE_LIMIT_REFILL_SECONDS", "ARKE_RATE_LIMIT_MAX_AGE_STALE_CLIENTS") {
+		t.Logf("Getting environment variables from the process environment")
+		return GetEnvMapFromList(os.Environ())
+	}
 	var envVars map[string]string
 	compose, err := readCompose(composeFile)
 	if err == nil {
