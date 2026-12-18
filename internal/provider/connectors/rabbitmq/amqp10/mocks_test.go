@@ -13,14 +13,14 @@ import (
 // rabbitMQAMQP10ConnectionMock is a mock implementation of the rabbitMQAMQP10ConnectionShim interface.
 type rabbitMQAMQP10ConnectionMock struct {
 	mock.Mock
-	serverProperties map[string]any
+	properties map[string]any
 }
 
 func (m *rabbitMQAMQP10ConnectionMock) Properties() map[string]any {
-	if m.serverProperties == nil {
-		return map[string]any{"version": "4.3.0"}
+	if m.properties != nil {
+		return m.properties
 	}
-	return m.serverProperties
+	return map[string]any{"version": "4.3.0"}
 }
 
 func (m *rabbitMQAMQP10ConnectionMock) NewConsumer(ctx context.Context, queueName string, opts rabbitmqamqp.IConsumerOptions) (rabbitMQAMQP10ConsumerShim, error) {

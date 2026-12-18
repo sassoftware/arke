@@ -56,6 +56,8 @@ type BrokerDetails struct {
 	stateChannel chan *rabbitmqamqp.StateChanged
 	// consumerSessionManagers holds *ConsumerSessionManager values by subscriptionKey.
 	consumerSessionManagers *util.ConcurrentMap
+	// delayedRetryQueues records quorum queues whose declarations enable broker-side delayed retry.
+	delayedRetryQueues *util.ConcurrentMap
 	// Lock order: bd.Lock, then manager locks, then a manager's transitionMu.
 	lifecycleMu sync.Mutex
 	generation  uint64
@@ -74,6 +76,27 @@ type BrokerDetails struct {
 	// tests) can wait for it to exit after a Disconnect, rather than letting
 	// it outlive the connection.
 	watcherWG sync.WaitGroup
+}
+
+func (bd *BrokerDetails) setDelayedRetryEnabled(queueName string, enabled bool) {
+	bd.Lock()
+	if bd.delayedRetryQueues == nil {
+		bd.delayedRetryQueues = util.NewConcurrentMap()
+	}
+	queues := bd.delayedRetryQueues
+	bd.Unlock()
+	queues.Add(queueName, enabled)
+}
+
+func (bd *BrokerDetails) isDelayedRetryEnabled(queueName string) bool {
+	bd.Lock()
+	queues := bd.delayedRetryQueues
+	bd.Unlock()
+	if queues == nil {
+		return false
+	}
+	enabled, ok := queues.Get(queueName)
+	return ok && enabled == true
 }
 
 // TODO: Issue 204 - implement connection watcher to handle state changes and reconnections. See https://github.com/rabbitmq/rabbitmq-amqp-go-client/blob/101a3222e9e3b440b815286c1e5635595817fb6f/docs/examples/reliable/reliable.go#L80 for an example of how this should be implemented. See https://github.com/sassoftware/arke/blob/d386f6817d75e3e4964fe924345e1b6b5e243953/internal/provider/connectors/amqp091/amqp091.go#L1851-L1852 for existing logic to be handled. Below is a bare minimum for testing, so save the review for issue 204.
