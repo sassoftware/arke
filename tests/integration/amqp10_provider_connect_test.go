@@ -264,6 +264,204 @@ func Test_AMQP10ProviderSubscribeRecoversFromBrokerClose(t *testing.T) {
 		5*time.Second, 200*time.Millisecond, "Disconnect left a broker connection open")
 }
 
+func Test_AMQP10DelayedRetryUsesConfiguredQuorumQueue(t *testing.T) {
+	f := newAMQP10SubscribeFixture(t, 30*time.Second, false)
+	data, status, err := f.managementRequest(http.MethodGet, "/api/overview", nil)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, status)
+	var overview struct {
+		Version string `json:"rabbitmq_version"`
+	}
+	require.NoError(t, json.Unmarshal(data, &overview))
+	var major, minor int
+	if _, err := fmt.Sscanf(overview.Version, "%d.%d", &major, &minor); err != nil || major < 4 || (major == 4 && minor < 3) {
+		t.Skipf("quorum delayed retry requires RabbitMQ 4.3+, found %q", overview.Version)
+	}
+
+	f.publishWhenRouted("retry-after-delay")
+	var first *pb.Message
+	select {
+	case first = <-f.messages:
+	case <-time.After(10 * time.Second):
+		t.Fatal("initial message was not delivered")
+	}
+	queueData, queueStatus, queueErr := f.managementRequest(http.MethodGet, "/api/queues/"+url.PathEscape(f.vhost)+"/"+url.PathEscape(amqp.SourceName(f.source)), nil)
+	require.NoError(t, queueErr)
+	require.Equal(t, http.StatusOK, queueStatus)
+	var queue struct {
+		Arguments map[string]any `json:"arguments"`
+	}
+	require.NoError(t, json.Unmarshal(queueData, &queue))
+	assert.Equal(t, "failed", queue.Arguments["x-delayed-retry-type"])
+
+	started := time.Now()
+	require.Nil(t, f.prov.Retry(f.ctx, f.source, first.GetUuid(), 2))
+	select {
+	case early := <-f.messages:
+		t.Fatalf("message was retried before its delay: %q after %s", early.GetUuid(), time.Since(started))
+	case <-time.After(time.Second):
+	}
+	select {
+	case redelivered := <-f.messages:
+		assert.Equal(t, "retry-after-delay", string(redelivered.GetBody()))
+		assert.GreaterOrEqual(t, time.Since(started), time.Second)
+	case <-time.After(10 * time.Second):
+		t.Fatal("message was not redelivered after delayed retry")
+	}
+}
+
+func Test_AMQP10DeliveryTimeoutRecreatesConsumerAndRedelivers(t *testing.T) {
+	t.Setenv("ARKE_BROKER_USERNAME", "admin")
+	t.Setenv("ARKE_BROKER_PASSWORD", "admin")
+	f := newAMQP10SubscribeFixture(t, 30*time.Second, false)
+	data, status, err := f.managementRequest(http.MethodGet, "/api/overview", nil)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, status)
+	var overview struct {
+		Version string `json:"rabbitmq_version"`
+	}
+	require.NoError(t, json.Unmarshal(data, &overview))
+	var major, minor int
+	if _, err := fmt.Sscanf(overview.Version, "%d.%d", &major, &minor); err != nil || major < 4 || (major == 4 && minor < 3) {
+		t.Skipf("delivery-release callbacks require RabbitMQ 4.3+, found %q", overview.Version)
+	}
+
+	queueName := amqp.SourceName(f.source)
+	require.Eventually(t, func() bool {
+		_, queueStatus, queueErr := f.managementRequest(http.MethodGet, "/api/queues/"+url.PathEscape(f.vhost)+"/"+url.PathEscape(queueName), nil)
+		return queueErr == nil && queueStatus == http.StatusOK
+	}, 15*time.Second, 200*time.Millisecond, "consumer queue was not declared")
+	policyName := "arke-amqp10-consumer-timeout-" + uuid.NewString()
+	policyBody, err := json.Marshal(map[string]any{
+		"pattern": "^" + queueName + "$",
+		"definition": map[string]any{
+			"consumer-timeout": 2000,
+		},
+		"priority": 0,
+		"apply-to": "quorum_queues",
+	})
+	require.NoError(t, err)
+	_, policyStatus, err := f.managementRequest(http.MethodPut, "/api/policies/"+url.PathEscape(f.vhost)+"/"+url.PathEscape(policyName), policyBody)
+	require.NoError(t, err)
+	require.Contains(t, []int{http.StatusCreated, http.StatusNoContent}, policyStatus)
+	t.Cleanup(func() {
+		_, deleteStatus, deleteErr := f.managementRequest(http.MethodDelete, "/api/policies/"+url.PathEscape(f.vhost)+"/"+url.PathEscape(policyName), nil)
+		if deleteErr != nil || (deleteStatus != http.StatusNoContent && deleteStatus != http.StatusNotFound) {
+			t.Errorf("delete consumer-timeout policy: status %d, error %v", deleteStatus, deleteErr)
+		}
+	})
+
+	f.publishWhenRouted("timeout-redelivery")
+	first := f.expectMessage("timeout-redelivery", 10*time.Second)
+	redelivered := f.expectMessage("timeout-redelivery", 15*time.Second)
+	assert.NotEqual(t, first.GetUuid(), redelivered.GetUuid(), "link recovery should produce a fresh Arke delivery UUID")
+}
+
+func Test_AMQP10StreamNackReplaysFailedOffsetAfterLaterAck(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	clientID := "test-amqp10-stream-nack-" + uuid.NewString()
+	ctx = peer.NewContext(ctx, &peer.Peer{Addr: mockPeerAddr{clientAddr: clientID}})
+	_, err := util.SetClientIdentifier(ctx, clientID)
+	require.NoError(t, err)
+	defer util.RemoveClientIdentifier(ctx)
+
+	connConfig := cfg.ConnectionConfigurationFromEnv()
+	if os.Getenv("ARKE_BROKER_HOSTNAME") == "" {
+		connConfig.Host = "127.0.0.1"
+	}
+	connConfig.ClientName = clientID
+	prov, err := provider.NewProvider("rabbitmq-amqp10")
+	require.NoError(t, err)
+	require.Nil(t, prov.Connect(ctx, &connConfig, false))
+	defer prov.Disconnect(ctx)
+
+	streamName := "arke-amqp10-nack-" + uuid.NewString()
+	consumerGroup := "nack-" + uuid.NewString()
+	username, password := amqp.GetUsernamePassword(&connConfig)
+	management, err := amqp.NewManagementClient(ctx, amqp.GetMgmtEndpoint(&connConfig), username, password, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cleanupCancel()
+		if err := deleteQueue(cleanupCtx, management, amqp.GetVhost(&connConfig), streamName); err != nil {
+			t.Errorf("delete AMQP 1.0 stream nack test stream: %v", err)
+		}
+	})
+	address := &pb.Address{Name: streamName, Type: pb.Address_STREAM, Subjects: []string{"nack-offset"}}
+	source := &pb.Source{
+		Name:          streamName,
+		Type:          pb.Source_STREAM,
+		Address:       address,
+		PrefetchCount: 2,
+		Options:       map[string]string{"Offset": "first", "ConsumerGroup": consumerGroup},
+	}
+	consumerMessages := make(chan *pb.Message, 10)
+	subscriptionDone := make(chan *pb.Error, 1)
+	subCtx, cancelSub := context.WithCancel(ctx)
+	defer cancelSub()
+	go func() { subscriptionDone <- prov.Subscribe(subCtx, source, consumerMessages) }()
+	require.Eventually(t, func() bool {
+		stats := prov.SourceStats(ctx, source)
+		return stats != nil && stats.Error == nil
+	}, 10*time.Second, 100*time.Millisecond, "AMQP 1.0 stream subscription did not declare the stream")
+
+	producerConn := connect()
+	defer producerConn.Close()
+	producer := pb.NewProducerClient(producerConn)
+	producerConfig := cfg.ConnectionConfigurationFromEnv()
+	// The producer runs inside the Arke compose service, so it must address
+	// RabbitMQ by its compose hostname rather than the test host's localhost.
+	producerConfig.Host = "rabbitmq"
+	producerConfig.ClientName = "amqp10-stream-nack-publisher-" + uuid.NewString()
+	producerAuth, err := producer.Connect(ctx, &producerConfig)
+	require.NoError(t, err)
+	require.True(t, producerAuth.GetSuccess(), "producer connection failed: %v", producerAuth.GetError())
+	defer producer.Disconnect(ctx, &pb.Empty{})
+	failedBody, laterBody := []byte("nack-offset-failed"), []byte("nack-offset-later")
+	for _, body := range [][]byte{failedBody, laterBody} {
+		published, publishErr := producer.PublishOne(ctx, &pb.Message{Body: body, Address: address})
+		require.NoError(t, publishErr)
+		require.True(t, published.GetSuccess(), "stream publish failed: %v", published.GetError())
+	}
+
+	first := receiveAMQP10StreamMessage(t, ctx, consumerMessages, subscriptionDone)
+	second := receiveAMQP10StreamMessage(t, ctx, consumerMessages, subscriptionDone)
+	require.Equal(t, failedBody, first.GetBody())
+	require.Equal(t, laterBody, second.GetBody())
+	require.Nil(t, prov.Ack(ctx, second.GetUuid()), "later Ack must not advance the stream checkpoint beyond the nacked offset")
+	require.Nil(t, prov.Nack(ctx, first.GetUuid()))
+
+	redelivered := receiveAMQP10StreamMessage(t, ctx, consumerMessages, subscriptionDone)
+	assert.Equal(t, failedBody, redelivered.GetBody(), "the failed offset must be replayed after the later Ack")
+	require.Nil(t, prov.Ack(ctx, redelivered.GetUuid()))
+	laterRedelivered := receiveAMQP10StreamMessage(t, ctx, consumerMessages, subscriptionDone)
+	assert.Equal(t, laterBody, laterRedelivered.GetBody(), "later acknowledged messages are replayed with the failed offset")
+	require.Nil(t, prov.Ack(ctx, laterRedelivered.GetUuid()))
+
+	cancelSub()
+	select {
+	case err := <-subscriptionDone:
+		assert.Nil(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("AMQP 1.0 stream subscription did not stop after cancellation")
+	}
+}
+
+func receiveAMQP10StreamMessage(t *testing.T, ctx context.Context, messages <-chan *pb.Message, done <-chan *pb.Error) *pb.Message {
+	t.Helper()
+	select {
+	case message := <-messages:
+		return message
+	case err := <-done:
+		t.Fatalf("AMQP 1.0 stream subscription returned early: %v", err)
+		return nil
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for AMQP 1.0 stream delivery: %v", ctx.Err())
+		return nil
+	}
+}
+
 // amqp10SubscribeFixture connects an AMQP 1.0 client and subscribes it to a new
 // queue. The management API publishes messages and drops the connection.
 type amqp10SubscribeFixture struct {
@@ -281,7 +479,7 @@ type amqp10SubscribeFixture struct {
 	password      string
 }
 
-func newAMQP10SubscribeFixture(t *testing.T, timeout time.Duration) *amqp10SubscribeFixture {
+func newAMQP10SubscribeFixture(t *testing.T, timeout time.Duration, autoDeleteQueue ...bool) *amqp10SubscribeFixture {
 	t.Helper()
 	if os.Getenv("ARKE_BROKER_HOSTNAME") == "" {
 		t.Setenv("ARKE_BROKER_HOSTNAME", "localhost")
@@ -299,10 +497,14 @@ func newAMQP10SubscribeFixture(t *testing.T, timeout time.Duration) *amqp10Subsc
 	require.NoError(t, err)
 
 	exchange := "arke-amqp10-subscribe-" + uuid.NewString()
+	autoDelete := true
+	if len(autoDeleteQueue) > 0 {
+		autoDelete = autoDeleteQueue[0]
+	}
 	source := &pb.Source{
 		Name:       exchange + "-queue",
 		Type:       pb.Source_QUEUE,
-		AutoDelete: true,
+		AutoDelete: autoDelete,
 		Address: &pb.Address{
 			Name:     exchange,
 			Type:     pb.Address_TOPIC,

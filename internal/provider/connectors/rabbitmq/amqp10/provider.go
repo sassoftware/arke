@@ -320,17 +320,19 @@ func (prov *rabbitMQAMQP10Provider) Nack(ctx context.Context, msgid string) *pb.
 		delivery.Nack()
 	case activeDelivery:
 		if delivery.delivery == nil {
-			bd.ActiveMessages.Delete(msgid)
+			deleteTrackedActiveDelivery(bd, msgid, delivery)
 			return &pb.Error{Message: fmt.Sprintf("Active delivery for message uuid %s has no delivery context", msgid)}
 		}
 
-		// Nack permanently rejects the delivery; this API has no requeue or
-		// disposition modifiers.
-		err := delivery.delivery.Discard(ctx, nil)
-		bd.ActiveMessages.Delete(msgid)
+		// Return the failed delivery to the broker for redelivery.
+		err := delivery.delivery.RequeueWithAnnotationsAndDeliveryFailed(ctx, nil, true)
+		if errors.Is(err, errSettlementInProgress) {
+			return &pb.Error{Message: fmt.Sprintf("Settlement already in progress for message uuid %s", msgid)}
+		}
+		deleteTrackedActiveDelivery(bd, msgid, delivery)
 		if err != nil {
 			util.Logger.Warn(i18n.ClientNackError, err.Error(), bd.ClientIdentifier)
-			return &pb.Error{Message: err.Error()}
+			return &pb.Error{Message: fmt.Sprintf("Nack failed for message uuid %s: %v", msgid, err)}
 		}
 	default:
 		return &pb.Error{Message: fmt.Sprintf("Invalid active delivery entry for message uuid %s", msgid)}
@@ -340,8 +342,63 @@ func (prov *rabbitMQAMQP10Provider) Nack(ctx context.Context, msgid string) *pb.
 	return nil
 }
 
-func (prov *rabbitMQAMQP10Provider) Retry(context.Context, *pb.Source, string, int32) *pb.Error {
-	return nil
+func (prov *rabbitMQAMQP10Provider) Retry(ctx context.Context, _ *pb.Source, msgid string, requeueDelay int32) *pb.Error {
+	bd, err := prov.getBrokerDetails(ctx)
+	if err != nil {
+		return &pb.Error{Message: err.Error()}
+	}
+
+	value, ok := bd.ActiveMessages.Get(msgid)
+	if !ok {
+		util.Logger.Debug(i18n.RetryNoMessage, bd.ClientIdentifier, msgid)
+		return &pb.Error{Message: fmt.Sprintf("No message with uuid %s", msgid)}
+	}
+
+	switch delivery := value.(type) {
+	case stream.ActiveMessage:
+		// Stream delayed Retry remains unsupported in this PR. The adapter only
+		// exposes offset storage and local Ack/Nack callbacks; retry needs an
+		// agreed policy for replaying later in-flight offsets.
+		return &pb.Error{Message: fmt.Sprintf("Delayed retry is not supported for stream message uuid %s", msgid)}
+	case activeDelivery:
+		if delivery.delivery == nil {
+			return &pb.Error{Message: fmt.Sprintf("Active delivery for message uuid %s has no delivery context", msgid)}
+		}
+		// RabbitMQ only applies the per-message delivery time when delayed retry
+		// is enabled on the quorum queue (RabbitMQ 4.3+). Existing queues and
+		// older brokers retain immediate requeue behavior.
+		var retryErr error
+		if delivery.delayedRetryEnabled {
+			retryErr = delivery.delivery.DelayRetry(ctx, time.Duration(requeueDelay)*time.Second, true)
+		} else {
+			retryErr = errors.New("delayed retry is unavailable for this queue or broker version")
+			util.Logger.Warn(fmt.Sprintf("Delayed retry unavailable for message %s; requeueing immediately", msgid))
+		}
+		if errors.Is(retryErr, errSettlementInProgress) {
+			return &pb.Error{Message: fmt.Sprintf("Settlement already in progress for message uuid %s", msgid)}
+		}
+		if retryErr != nil {
+			if delivery.delayedRetryEnabled {
+				util.Logger.Debugf("Failed to schedule delayed retry for message [%s], requeueing instead: %v", msgid, retryErr)
+			}
+			requeueErr := delivery.delivery.RequeueWithAnnotationsAndDeliveryFailed(ctx, nil, true)
+			if requeueErr != nil {
+				if errors.Is(requeueErr, errSettlementInProgress) {
+					return &pb.Error{Message: fmt.Sprintf("Settlement already in progress for message uuid %s", msgid)}
+				}
+				return &pb.Error{Message: fmt.Sprintf("Retry failed for message uuid %s: delayed retry: %v; requeue fallback: %v", msgid, retryErr, requeueErr)}
+			}
+			deleteTrackedActiveDelivery(bd, msgid, delivery)
+			util.Logger.Debugf("Requeued message [%s] after delayed retry failed", msgid)
+			return nil
+		}
+
+		deleteTrackedActiveDelivery(bd, msgid, delivery)
+		util.Logger.Debug(i18n.RetryMessage, bd.ClientIdentifier, msgid, requeueDelay)
+		return nil
+	default:
+		return &pb.Error{Message: fmt.Sprintf("Invalid active delivery entry for message uuid %s", msgid)}
+	}
 }
 
 func (prov *rabbitMQAMQP10Provider) DeadLetter(context.Context, *pb.Source, string) *pb.Error {
@@ -489,7 +546,7 @@ func (prov *rabbitMQAMQP10Provider) declareExchange(address *pb.Address, bd *Bro
 	return nil
 }
 
-func queueSpecification(source *pb.Source) (rabbitmqamqp.IQueueSpecification, error) {
+func queueSpecification(source *pb.Source, enableDelayedRetry bool) (rabbitmqamqp.IQueueSpecification, error) {
 	if source.GetType() == pb.Source_STREAM {
 		return nil, errors.New("stream sources are not supported for queue declaration")
 	}
@@ -533,14 +590,18 @@ func queueSpecification(source *pb.Source) (rabbitmqamqp.IQueueSpecification, er
 	// Match AMQP 0.9.1 by expressing auto-delete/exclusive behavior through expiry.
 	// DLX exchanges and bindings are configured separately.
 	if isQuorum {
-		return &rabbitmqamqp.QuorumQueueSpecification{
+		specification := &rabbitmqamqp.QuorumQueueSpecification{
 			Name:                 name,
 			AutoExpire:           expires,
 			MessageTTL:           messageTTL,
 			SingleActiveConsumer: source.GetSingleActiveConsumer(),
 			DeadLetterExchange:   deadLetterExchange,
 			DeadLetterRoutingKey: deadLetterRoutingKey,
-		}, nil
+		}
+		if enableDelayedRetry {
+			specification.DelayedRetryType = rabbitmqamqp.QuorumQueueDelayedRetryFailed
+		}
+		return specification, nil
 	}
 	return &rabbitmqamqp.ClassicQueueSpecification{
 		Name:                 name,
@@ -554,22 +615,46 @@ func queueSpecification(source *pb.Source) (rabbitmqamqp.IQueueSpecification, er
 
 func (prov *rabbitMQAMQP10Provider) declareQueue(source *pb.Source, bd *BrokerDetails) error {
 	name := amqp.SourceName(source)
-
-	specification, err := queueSpecification(source)
-	if err != nil {
-		return err
-	}
 	conn := bd.connection()
 	if conn == nil {
 		return errConnectionUnavailable
+	}
+	delayedRetryEnabled := amqp.IsQuorum(source) && supportsQuorumDelayedRetry(conn.Properties())
+	specification, err := queueSpecification(source, delayedRetryEnabled)
+	if err != nil {
+		return err
 	}
 	_, declarationErr := conn.DeclareQueue(bd.ctx, specification)
 	if declarationErr != nil && !errors.Is(declarationErr, rabbitmqamqp.ErrPreconditionFailed) {
 		util.Logger.Warn(i18n.ClientQueueDeclareError, declarationErr.Error(), bd.ClientIdentifier)
 		return declarationErr
 	}
+	if declarationErr != nil && delayedRetryEnabled {
+		util.Logger.Warn(fmt.Sprintf("Queue %s rejected the delayed-retry settings; retries will requeue immediately", name))
+		delayedRetryEnabled = false
+	}
+	bd.setDelayedRetryEnabled(name, delayedRetryEnabled)
 	bd.EntityTracker().AddQueue(name)
 	return nil
+}
+
+func supportsQuorumDelayedRetry(properties map[string]any) bool {
+	product, productOK := properties["product"].(string)
+	version, versionOK := properties["version"].(string)
+	if !productOK || !strings.EqualFold(product, "RabbitMQ") || !versionOK {
+		return false
+	}
+
+	versionParts := strings.SplitN(strings.TrimPrefix(version, "v"), ".", 3)
+	if len(versionParts) < 2 {
+		return false
+	}
+	major, majorErr := strconv.Atoi(versionParts[0])
+	minor, minorErr := strconv.Atoi(versionParts[1])
+	if majorErr != nil || minorErr != nil {
+		return false
+	}
+	return major > 4 || (major == 4 && minor >= 3)
 }
 
 func (prov *rabbitMQAMQP10Provider) declareBindings(source *pb.Source, bd *BrokerDetails) error {
