@@ -63,6 +63,7 @@ type amqp091ChannelShim interface {
 // amqp091Connection A connection to the broker
 type amqp091Connection struct {
 	amqp091ConnectionShim //nolint:unused
+	serverProduct         string
 	connection            *amqp.Connection
 	connStr               string
 	tlsCfg                *tls.Config
@@ -111,7 +112,14 @@ func (ac *amqp091Connection) Connect() error {
 		return err
 	}
 	ac.connection = conn
+	ac.serverProduct = serverProductFromProperties(conn.Properties)
 	return nil
+}
+
+// ServerProduct returns the broker product name from the AMQP handshake
+// (for example "RabbitMQ" or "LavinMQ"), or "" if the broker did not send one.
+func (ac *amqp091Connection) ServerProduct() string {
+	return ac.serverProduct
 }
 
 // NewChannel Create a new channel on the connection

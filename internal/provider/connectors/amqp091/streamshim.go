@@ -24,7 +24,7 @@ type streamConnectionShim interface {
 	IsClosed() bool
 	GetPublisher(streamName, publisherName string, confirm bool) streamPublisherShim
 	PutPublisher(confirm bool, publisher streamPublisherShim)
-	NewConsumer(streamName string, consumerName string, offset string, handler stream.MessagesHandler, singleActive bool) (streamConsumerShim, error)
+	NewConsumer(streamName string, consumerName string, offset string, prefetch int, handler stream.MessagesHandler, singleActive bool) (streamConsumerShim, error)
 	DeclareStream(streamName string, ttl int64) error
 	GetConsumerOffset(streamName string, consumerName string) (int64, error)
 	StoreOffset(streamName string, consumerName string, offset int64) error
@@ -46,7 +46,7 @@ type streamConnection struct {
 }
 
 type streamPublisherShim interface {
-	Publish(streamMessage) error
+	Publish(ctx context.Context, msg streamMessage) error
 	GetPCChannel() chan streamMessageResponseShim
 	GetStreamName() string
 	GetPublisherName() string
@@ -62,6 +62,11 @@ type streamPublisher struct {
 
 type streamConsumerShim interface {
 	Close() error
+	// Closed is closed when the consumer terminates without Close being
+	// called (broker connection lost). A nil channel disables that
+	// select arm; RabbitMQ's HA consumer reconnects internally and
+	// never dies silently, so it returns nil.
+	Closed() <-chan struct{}
 }
 
 type streamConsumer struct {
@@ -207,7 +212,10 @@ func (sc *streamConnection) newPublisher(streamName, publisherName string, confi
 	return streamPublisher{streamName: streamName, publisherName: publisherName, publisher: producer, pcChannel: pcChan}
 }
 
-func (sc *streamConnection) NewConsumer(streamName string, consumerName string, offset string, handler stream.MessagesHandler, singleActive bool) (streamConsumerShim, error) {
+func (sc *streamConnection) NewConsumer(streamName string, consumerName string, offset string, prefetch int, handler stream.MessagesHandler, singleActive bool) (streamConsumerShim, error) {
+	// RabbitMQ Streams uses credit-based flow control; prefetch only bounds
+	// the arke in-flight latch on that path.
+	_ = prefetch
 	sc.envLock.Lock()
 	defer sc.envLock.Unlock()
 	// QueryOffset returns an error if the consumer has yet to store an
@@ -291,7 +299,7 @@ func (sc *streamConnection) GetStreamOffset(streamName string) (int64, error) {
 		}
 	}
 
-	cons, err := sc.NewConsumer(streamName, fakeConsumerName, "last", handleMessages, false)
+	cons, err := sc.NewConsumer(streamName, fakeConsumerName, "last", 0, handleMessages, false)
 	if err != nil {
 		return 0, err
 	}
@@ -323,7 +331,7 @@ func (sp streamPublisher) GetStreamName() string {
 	return sp.streamName
 }
 
-func (sp streamPublisher) Publish(msg streamMessage) error {
+func (sp streamPublisher) Publish(_ context.Context, msg streamMessage) error {
 	compressedMsg, err := compressMessage(msg)
 	if err != nil {
 		util.Logger.Debugf("Compression failed, sending uncompressed message: %v", err)
@@ -343,4 +351,8 @@ func (sp streamPublisher) GetPCChannel() chan streamMessageResponseShim {
 
 func (scc *streamConsumer) Close() error {
 	return scc.consumer.Close()
+}
+
+func (scc *streamConsumer) Closed() <-chan struct{} {
+	return nil
 }

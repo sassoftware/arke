@@ -120,7 +120,12 @@ type BrokerDetails struct {
 	lastPubSubEvent  time.Time
 	tlsConfig        *tls.Config
 	tlsEnabled       bool
-	shutdownChan     chan bool
+	// serverProduct holds the broker product name from the AMQP handshake
+	// (for example "RabbitMQ" or "LavinMQ") as a string; empty means
+	// unknown. It is written on (re)connect and read on message paths,
+	// so it is an atomic.Value rather than a plain string field.
+	serverProduct atomic.Value
+	shutdownChan  chan bool
 	// watcherWG tracks the connectionWatcher goroutine so callers (notably
 	// tests) can wait for it to exit after a Disconnect, rather than letting
 	// it outlive the connection.
@@ -632,6 +637,24 @@ func sourceTypeToAmqpType(source *pb.Source) (string, error) {
 func (bd *BrokerDetails) exchangeKnown(name string) bool {
 	_, ok := bd.knownExchanges.Get(name)
 	return ok
+}
+
+// brokerIsLavinMQ reports whether the connected broker is LavinMQ, as
+// reported by the AMQP handshake. Unknown brokers (and test doubles that
+// do not report a product) are treated as RabbitMQ.
+func (bd *BrokerDetails) setServerProduct(product string) {
+	bd.serverProduct.Store(product)
+}
+
+func (bd *BrokerDetails) brokerProduct() string {
+	if v := bd.serverProduct.Load(); v != nil {
+		return v.(string)
+	}
+	return ""
+}
+
+func (bd *BrokerDetails) brokerIsLavinMQ() bool {
+	return strings.EqualFold(bd.brokerProduct(), "LavinMQ")
 }
 
 func (bd *BrokerDetails) queueKnown(name string) bool {
@@ -1207,6 +1230,7 @@ func (prov *amqp091provider) queueSubscribe(ctx context.Context, bd *BrokerDetai
 			if msg.ContentEncoding != "" {
 				headers["Content-Encoding"] = msg.ContentEncoding
 			}
+			bd.addReceivedTimestampHeader(headers)
 			message := &pb.Message{Uuid: messageUUID, Body: msg.Body, Headers: headers, Address: source.GetAddress()}
 
 			_, span := tracing.SpanFromHeaders(ctx, message.GetHeaders(), source.GetAddress().GetName()+" received from broker", trace.SpanKindInternal)
@@ -1272,8 +1296,8 @@ func (prov *amqp091provider) streamSubscribe(ctx context.Context, bd *BrokerDeta
 	if strConnErr != nil {
 		return strConnErr
 	}
-
-	if bd.StreamConnection.IsClosed() {
+	conn := bd.streamConnection()
+	if conn == nil || conn.IsClosed() {
 		return &pb.Error{Message: errMsgConnectionClosed}
 	}
 
@@ -1295,7 +1319,7 @@ func (prov *amqp091provider) streamSubscribe(ctx context.Context, bd *BrokerDeta
 		_ = prov.declareExchange(source.GetAddress(), bd)
 	}
 
-	dErr := bd.StreamConnection.DeclareStream(source.GetName(), ttl)
+	dErr := conn.DeclareStream(source.GetName(), ttl)
 	if dErr != nil {
 		return &pb.Error{IsFatal: true, Message: fmt.Sprintf("failed to declare stream: %s", dErr.Error())}
 	}
@@ -1361,7 +1385,7 @@ func (prov *amqp091provider) streamSubscribe(ctx context.Context, bd *BrokerDeta
 				consumerOffset := ctx.Consumer.GetOffset()
 				util.Logger.Tracef("Ack of message(%s) on stream %s%s with offset %d", messageUUID, ctx.Consumer.GetStreamName(), consumerGroup, consumerOffset)
 
-				offsetErr := bd.StreamConnection.StoreOffset(source.GetName(), consumerName, consumerOffset)
+				offsetErr := conn.StoreOffset(source.GetName(), consumerName, consumerOffset)
 				if offsetErr != nil {
 					util.Logger.Debugf("Ack of message(%s) on stream %s%s failed : %s", messageUUID, ctx.Consumer.GetStreamName(), consumerGroup, offsetErr.Error())
 				}
@@ -1379,11 +1403,32 @@ func (prov *amqp091provider) streamSubscribe(ctx context.Context, bd *BrokerDeta
 		atomic.AddInt64(&bd.consumed, 1)
 	}
 
-	consumer, _ := bd.StreamConnection.NewConsumer(source.GetName(), consumerName, offset, handleMessages, source.GetSingleActiveConsumer())
+	consumer, consumerErr := conn.NewConsumer(source.GetName(), consumerName, offset, int(source.GetPrefetchCount()), handleMessages, source.GetSingleActiveConsumer())
+	if consumerErr != nil {
+		return &pb.Error{Message: consumerErr.Error()}
+	}
 	bd.incrementStreamCount()
 	defer bd.decrementStreamCount()
-	<-ctx.Done()
-	_ = consumer.Close()
+	defer func() { _ = consumer.Close() }()
+	select {
+	case <-ctx.Done():
+	case <-consumer.Closed():
+		if bd.clientDisconnect.Load() {
+			// Intentional client disconnect: the flag is set before the
+			// stream connection is closed, so this closure is expected
+			// teardown, not broker loss. Keep the historical behavior
+			// (return nil when the subscription context ends) so the
+			// client sees a clean EOF.
+			<-ctx.Done()
+		} else {
+			// Consumer died with the broker connection (the LavinMQ shim
+			// has no in-place consumer reconnect); fail the subscription
+			// so the client re-subscribes instead of hanging silently.
+			// RabbitMQ's HA consumer returns a nil Closed channel and
+			// never lands here.
+			return &pb.Error{Message: errMsgConnectionClosed}
+		}
+	}
 	return nil
 }
 
@@ -1426,8 +1471,12 @@ func (prov *amqp091provider) disconnectClientByIdentifier(clientIdentifier strin
 		_ = bd.Connection.Close()
 	}
 
-	if bd.StreamConnection != nil {
-		_ = bd.StreamConnection.Close()
+	bd.streamConnMu.Lock()
+	conn := bd.StreamConnection
+	bd.StreamConnection = nil
+	bd.streamConnMu.Unlock()
+	if conn != nil {
+		_ = conn.Close()
 	}
 	prov.connections.Delete(clientIdentifier)
 
@@ -1584,8 +1633,8 @@ func (prov *amqp091provider) publishOneStream(ctx context.Context, msg *pb.Messa
 	if strConnErr != nil {
 		return strConnErr
 	}
-
-	if bd.StreamConnection.IsClosed() {
+	conn := bd.streamConnection()
+	if conn == nil || conn.IsClosed() {
 		return &pb.Error{Message: errMsgConnectionClosed}
 	}
 
@@ -1593,13 +1642,22 @@ func (prov *amqp091provider) publishOneStream(ctx context.Context, msg *pb.Messa
 		return &pb.Error{Message: "PublisherName not set on message, PublisherName is required when PublishID is set"}
 	}
 
-	publisher := bd.StreamConnection.GetPublisher(msg.GetAddress().GetName(), msg.GetPublisherName(), msg.GetConfirm())
+	publisher := conn.GetPublisher(msg.GetAddress().GetName(), msg.GetPublisherName(), msg.GetConfirm())
 	if publisher == nil {
 		return &pb.Error{Message: "connected to broker, but failed to create a stream publisher"}
 	}
-	defer bd.StreamConnection.PutPublisher(msg.GetConfirm(), publisher)
+	defer conn.PutPublisher(msg.GetConfirm(), publisher)
 
 	return prov.streamPrepareAndSend(ctx, msg, bd, publisher)
+}
+
+// streamConnection returns the current stream connection under the same lock
+// getStreamConnection uses to rebuild it, so readers never observe a torn or
+// half-initialized value.
+func (bd *BrokerDetails) streamConnection() streamConnectionShim {
+	bd.streamConnMu.Lock()
+	defer bd.streamConnMu.Unlock()
+	return bd.StreamConnection
 }
 
 func (prov *amqp091provider) getStreamConnection(bd *BrokerDetails) *pb.Error {
@@ -1608,6 +1666,24 @@ func (prov *amqp091provider) getStreamConnection(bd *BrokerDetails) *pb.Error {
 	bd.streamConnMu.Lock()
 	defer bd.streamConnMu.Unlock()
 	if bd.StreamConnection != nil {
+		if !bd.brokerIsLavinMQ() || !bd.StreamConnection.IsClosed() {
+			return nil
+		}
+		// The LavinMQ shim owns a plain AMQP connection with no internal
+		// reconnect (unlike RabbitMQ's HA stream clients), so a closed
+		// stream connection must be rebuilt here or every stream call
+		// fails with "connection closed" until the client disconnects.
+		_ = bd.StreamConnection.Close()
+		bd.StreamConnection = nil
+	}
+	if bd.brokerIsLavinMQ() {
+		// LavinMQ has no RabbitMQ Streams listener, but its stream queues
+		// are AMQP-native, so back streams with an AMQP stream connection.
+		conn := NewLavinStreamConnection(bd)
+		if connErr := conn.Connect(); connErr != nil {
+			return &pb.Error{Message: fmt.Sprintf("failed to create stream connection to broker: %s", connErr.Error())}
+		}
+		bd.StreamConnection = conn
 		return nil
 	}
 
@@ -1686,7 +1762,7 @@ func (prov *amqp091provider) streamPrepareAndSend(ctx context.Context, msg *pb.M
 	strMsg := streamMessage{Body: msg.GetBody()}
 	strMsg.Headers = msg.GetHeaders()
 	strMsg.PublishID = msg.GetPublishId()
-	err := publisher.Publish(strMsg)
+	err := publisher.Publish(ctx, strMsg)
 	span.AddEvent("message published to stream")
 
 	if err != nil {
@@ -1766,14 +1842,22 @@ func (bd *BrokerDetails) updateCurrentOffsetStat(source *pb.Source, stats *pb.So
 		stats.Error = cErr
 		return
 	}
+	conn := bd.streamConnection()
+	if conn == nil {
+		return
+	}
 	// Ignore the error here, we will get an error if we have never stored
 	// an offset (aka. never consumed)
-	consumerOffset, _ := bd.StreamConnection.GetConsumerOffset(source.GetName(), consumerName)
+	consumerOffset, _ := conn.GetConsumerOffset(source.GetName(), consumerName)
 	stats.CurrentOffset = consumerOffset
 }
 
 func (bd *BrokerDetails) updateStreamOffsetStat(source *pb.Source, stats *pb.SourceStats) {
-	streamOffset, err := bd.StreamConnection.GetStreamOffset(source.GetName())
+	conn := bd.streamConnection()
+	if conn == nil {
+		return
+	}
+	streamOffset, err := conn.GetStreamOffset(source.GetName())
 	if err != nil {
 		stats.Error = &pb.Error{
 			Message: err.Error(),
@@ -2008,6 +2092,10 @@ func (bd *BrokerDetails) connect() (bool, error) {
 	}
 
 	bd.Connection = conn
+	bd.setServerProduct("")
+	if sp, ok := conn.(interface{ ServerProduct() string }); ok {
+		bd.setServerProduct(sp.ServerProduct())
+	}
 	bd.RetryChannel = nil
 	bd.ErrorChannel = make(chan amqp091Error, 1)
 	bd.ErrorChannel = bd.Connection.NotifyClose(bd.ErrorChannel) // this looks unneeded but it aids in unit testing

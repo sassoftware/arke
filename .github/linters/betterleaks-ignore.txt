@@ -7,3 +7,8 @@ Makefile:generic-password:187
 tools/anarkey/example-config-queue.json:generic-password:9
 tools/anarkey/example-config-stream.json:generic-password:9
 examples/all_in_one/main.go:generic-password:46
+internal/provider/connectors/amqp091/amqp091helpers_test.go:generic-password:52
+.github/workflows/ci.yaml:curl-auth-user:230
+.github/workflows/ci.yaml:curl-auth-user:233
+.github/workflows/ci.yaml:curl-password:229
+.github/workflows/ci.yaml:curl-password:232

@@ -1,0 +1,256 @@
+// Copyright © 2026, SAS Institute Inc., Cary, NC, USA.  All Rights Reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package amqp091
+
+import (
+	"crypto/tls"
+	"strings"
+	"sync"
+	"testing"
+
+	amqp "github.com/rabbitmq/amqp091-go"
+	streamamqp "github.com/rabbitmq/rabbitmq-stream-go-client/pkg/amqp"
+	"github.com/rabbitmq/rabbitmq-stream-go-client/pkg/stream"
+	pb "github.com/sassoftware/arke/api"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// Brokers differ on empty header tables: RabbitMQ round-trips them, while
+// LavinMQ delivers nil Headers. Consumers assign into Headers, so the
+// conversion must always produce a writable map.
+func TestFromAmqpMessageNilHeadersBecomesEmptyMap(t *testing.T) {
+	msg := fromAmqpMessage(amqp.Delivery{Body: []byte("x")})
+	require.NotNil(t, msg.Headers)
+	msg.Headers["k"] = "v" // must not panic
+	assert.Equal(t, "v", msg.Headers["k"])
+}
+
+const (
+	lavinMQProduct  = "LavinMQ"
+	rabbitMQProduct = "RabbitMQ"
+	productKey      = "product"
+	guestCredential = "guest"
+)
+
+func TestServerProductFromProperties(t *testing.T) {
+	assert.Equal(t, lavinMQProduct, serverProductFromProperties(amqp.Table{productKey: lavinMQProduct}))
+	assert.Equal(t, rabbitMQProduct, serverProductFromProperties(amqp.Table{productKey: rabbitMQProduct}))
+	assert.Empty(t, serverProductFromProperties(nil))
+	assert.Empty(t, serverProductFromProperties(amqp.Table{productKey: 42}))
+}
+
+func brokerWithProduct(product string) *BrokerDetails {
+	bd := &BrokerDetails{}
+	bd.setServerProduct(product)
+	return bd
+}
+
+func TestBrokerIsLavinMQ(t *testing.T) {
+	assert.True(t, brokerWithProduct(lavinMQProduct).brokerIsLavinMQ())
+	assert.True(t, brokerWithProduct("lavinmq").brokerIsLavinMQ())
+	assert.False(t, brokerWithProduct(rabbitMQProduct).brokerIsLavinMQ())
+	assert.False(t, (&BrokerDetails{}).brokerIsLavinMQ())
+	assert.Empty(t, (&BrokerDetails{}).brokerProduct())
+}
+
+func TestGetStreamConnectionLavinMQ(t *testing.T) {
+	prov := &amqp091provider{}
+	bd := brokerWithProduct(lavinMQProduct)
+	bd.connectionConfig = &pb.ConnectionConfiguration{
+		Host: "127.0.0.1", Port: 1,
+		Credentials: &pb.Credentials{Username: guestCredential, Password: guestCredential},
+	}
+	oldNewLavin := NewLavinStreamConnection
+	oldNewStream := NewStreamConn
+	t.Cleanup(func() {
+		NewLavinStreamConnection = oldNewLavin
+		NewStreamConn = oldNewStream
+	})
+	lavinCalled := false
+	NewLavinStreamConnection = func(b *BrokerDetails) streamConnectionShim {
+		lavinCalled = true
+		return oldNewLavin(b)
+	}
+	NewStreamConn = func(string, string, *tls.Config) streamConnectionShim {
+		t.Error("RabbitMQ stream constructor used for a LavinMQ broker")
+		return &lavinStreamConnection{}
+	}
+	// LavinMQ gets an AMQP-backed stream connection; dialing an
+	// unreachable broker fails with a connect error, not "not supported".
+	err := prov.getStreamConnection(bd)
+	require.NotNil(t, err)
+	assert.True(t, lavinCalled, "LavinMQ branch must construct the LavinMQ connection")
+	assert.Contains(t, err.GetMessage(), "failed to create stream connection")
+	assert.NotContains(t, err.GetMessage(), "not supported")
+	assert.Nil(t, bd.StreamConnection)
+}
+
+func TestLavinStreamConsumeArgs(t *testing.T) {
+	cases := []struct {
+		offset string
+		last   int64
+		want   interface{}
+	}{
+		{"first", -1, streamOffsetFirst},
+		{"continue", -1, int64(1)},
+		{"continue", 4, int64(6)},
+		{"last", 4, streamOffsetLast},
+		{"next", 4, streamOffsetNext},
+		{"", 4, streamOffsetNext},
+		{"7", 4, int64(8)},
+	}
+	for _, tc := range cases {
+		args, err := lavinStreamConsumeArgs(tc.offset, tc.last)
+		require.NoError(t, err, tc.offset)
+		assert.Equal(t, tc.want, args["x-stream-offset"], tc.offset)
+	}
+	_, err := lavinStreamConsumeArgs("bogus", 0)
+	assert.Error(t, err)
+}
+
+func TestLavinOffsetQueueName(t *testing.T) {
+	// Names needing no sanitization keep their plain queue name, so
+	// offset records written before the hash suffix existed stay valid.
+	assert.Equal(t, "arke.streamoffsets.s1.consA", lavinOffsetQueueName("s1", "consA"))
+	// Sanitization is many-to-one; names that sanitize to the same queue
+	// name must still map to different queues via the hash suffix.
+	assert.NotEqual(t, lavinOffsetQueueName("a/b", "c"), lavinOffsetQueueName("a:b", "c"))
+	assert.NotEqual(t, lavinOffsetQueueName("a", "b/c"), lavinOffsetQueueName("a", "b:c"))
+	// Dots in either name make the '.' join ambiguous without the hash.
+	assert.NotEqual(t, lavinOffsetQueueName("a.b", "c"), lavinOffsetQueueName("a", "b.c"))
+	assert.True(t, strings.HasPrefix(lavinOffsetQueueName("a.b", "c"), "arke.streamoffsets.a.b.c-"))
+	assert.True(t, strings.HasPrefix(lavinOffsetQueueName("a/b", "c"), "arke.streamoffsets.a_b.c-"))
+	long := strings.Repeat("x", 300)
+	assert.LessOrEqual(t, len(lavinOffsetQueueName(long, long)), 255)
+}
+
+func TestSetStreamConsumerOffset(t *testing.T) {
+	consumer := newLavinStreamConsumer()
+	setStreamConsumerOffset(consumer, 42)
+	assert.Equal(t, int64(42), consumer.GetOffset())
+	assert.Equal(t, "", consumer.GetStreamName())
+
+	// The write runs on the consume goroutine while ack handling reads
+	// GetOffset on other goroutines; go test -race guards the locking.
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 1000 {
+				_ = consumer.GetOffset()
+			}
+		}()
+	}
+	for i := int64(0); i < 1000; i++ {
+		setStreamConsumerOffset(consumer, i)
+	}
+	wg.Wait()
+}
+
+func TestGetStreamConnectionLavinMQRebuildsClosedConnection(t *testing.T) {
+	prov := &amqp091provider{}
+	bd := brokerWithProduct(lavinMQProduct)
+	bd.StreamConnection = &lavinStreamConnection{closed: true}
+	bd.connectionConfig = &pb.ConnectionConfiguration{
+		Host: "127.0.0.1", Port: 1,
+		Credentials: &pb.Credentials{Username: guestCredential, Password: guestCredential},
+	}
+	// A closed LavinMQ stream connection must be rebuilt (dial attempted,
+	// error surfaced, no stale connection kept), not returned as-is.
+	err := prov.getStreamConnection(bd)
+	require.NotNil(t, err)
+	assert.Contains(t, err.GetMessage(), "failed to create stream connection")
+	assert.Nil(t, bd.StreamConnection)
+}
+
+func TestLavinOffsetErrorsOnClosedConnection(t *testing.T) {
+	conn := &lavinStreamConnection{closed: true}
+	err := conn.StoreOffset("s", "c", 1)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), errMsgConnectionClosed)
+
+	_, err = conn.GetConsumerOffset("s", "c")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), errMsgConnectionClosed)
+	assert.NotErrorIs(t, err, errOffsetNotFound)
+}
+
+type fakeAcknowledger struct{}
+
+func (fakeAcknowledger) Ack(uint64, bool) error        { return nil }
+func (fakeAcknowledger) Nack(uint64, bool, bool) error { return nil }
+func (fakeAcknowledger) Reject(uint64, bool) error     { return nil }
+
+func TestConsumeLoopDedupAndOffsetFallback(t *testing.T) {
+	conn := &lavinStreamConnection{}
+	deliveries := make(chan amqp.Delivery, 3)
+	deliveries <- amqp.Delivery{
+		Acknowledger: fakeAcknowledger{},
+		Headers:      amqp.Table{lavinStreamOffsetArg: int64(5), lavinDedupHeaderName: "pub:1"},
+		Body:         []byte("one"),
+	}
+	deliveries <- amqp.Delivery{
+		Acknowledger: fakeAcknowledger{},
+		Headers:      amqp.Table{lavinStreamOffsetArg: int64(6), lavinDedupHeaderName: "pub:1"},
+		Body:         []byte("one-dup"),
+	}
+	deliveries <- amqp.Delivery{
+		Acknowledger: fakeAcknowledger{},
+		Body:         []byte("two"),
+	}
+	close(deliveries)
+
+	var bodies []string
+	var offsets []int64
+	handler := func(ctx stream.ConsumerContext, msg *streamamqp.Message) {
+		bodies = append(bodies, string(msg.Data[0]))
+		offsets = append(offsets, ctx.Consumer.GetOffset())
+		_, leaked := msg.ApplicationProperties[lavinDedupHeaderName]
+		assert.False(t, leaked, "dedup header must be stripped before handler")
+	}
+	conn.consumeLoop(deliveries, handler, &lavinStreamConsumer{done: make(chan struct{})})
+
+	// The duplicate publish is filtered; the headerless delivery falls
+	// back to the next offset after the previous delivery (6 -> 5+1).
+	assert.Equal(t, []string{"one", "two"}, bodies)
+	assert.Equal(t, []int64{4, 6}, offsets)
+}
+
+func TestConsumeLoopSignalsClosedOnChannelEnd(t *testing.T) {
+	conn := &lavinStreamConnection{}
+	consumer := &lavinStreamConsumer{done: make(chan struct{})}
+	deliveries := make(chan amqp.Delivery)
+	close(deliveries)
+	conn.consumeLoop(deliveries, func(stream.ConsumerContext, *streamamqp.Message) {}, consumer)
+	select {
+	case <-consumer.Closed():
+	default:
+		t.Fatal("Closed() not signaled after consume loop ended")
+	}
+}
+
+func TestAddReceivedTimestampHeader(t *testing.T) {
+	lavin := brokerWithProduct(lavinMQProduct)
+	headers := map[string]string{}
+	lavin.addReceivedTimestampHeader(headers)
+	assert.Contains(t, headers, timeStampInMSHeaderName)
+
+	// Existing interceptor-stamped value is kept.
+	headers[timeStampInMSHeaderName] = "123"
+	lavin.addReceivedTimestampHeader(headers)
+	assert.Equal(t, "123", headers[timeStampInMSHeaderName])
+
+	// RabbitMQ path is untouched (interceptor owns the header there).
+	rabbit := brokerWithProduct(rabbitMQProduct)
+	rabbitHeaders := map[string]string{}
+	rabbit.addReceivedTimestampHeader(rabbitHeaders)
+	assert.NotContains(t, rabbitHeaders, timeStampInMSHeaderName)
+}
+
+func TestFromAmqpMessageKeepsHeaders(t *testing.T) {
+	msg := fromAmqpMessage(amqp.Delivery{Body: []byte("x"), Headers: amqp.Table{"a": "b"}})
+	assert.Equal(t, "b", msg.Headers["a"])
+}

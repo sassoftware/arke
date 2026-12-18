@@ -62,9 +62,9 @@ func (m *streamConnectionMock) PutPublisher(confirm bool, _ streamPublisherShim)
 	m.Called(confirm)
 }
 
-func (m *streamConnectionMock) NewConsumer(streamName string, consumerName string, offset string,
+func (m *streamConnectionMock) NewConsumer(streamName string, consumerName string, offset string, prefetch int,
 	handler stream.MessagesHandler, singleActive bool) (streamConsumerShim, error) {
-	args := m.Called(streamName, consumerName, offset, handler, singleActive)
+	args := m.Called(streamName, consumerName, offset, prefetch, handler, singleActive)
 	addr := stockAddress()
 	addr.Name = streamName
 	cCtx := stockStreamConsumerContext()
@@ -107,7 +107,7 @@ type streamPublisherMock struct {
 	mock.Mock
 }
 
-func (m *streamPublisherMock) Publish(arg1 streamMessage) error {
+func (m *streamPublisherMock) Publish(_ context.Context, arg1 streamMessage) error {
 	args := m.Called(arg1)
 	return args.Error(0)
 }
@@ -142,6 +142,12 @@ type streamConsumerMock struct {
 func (m *streamConsumerMock) Close() error {
 	args := m.Called()
 	return args.Error(0)
+}
+
+// Closed mirrors the RabbitMQ HA consumer: it reconnects internally
+// and never signals closure, so existing expectations are unaffected.
+func (m *streamConsumerMock) Closed() <-chan struct{} {
+	return nil
 }
 
 type streamMessageResponseShimMock struct {
@@ -545,7 +551,7 @@ func Test_SubscribeStream(t *testing.T) {
 
 	pmock := &streamConsumerMock{}
 	pmock.On("Close").Return(nil)
-	smock.On("NewConsumer", src.GetName(), src.GetName(), src.GetOptions()["Offset"], mock.Anything, mock.AnythingOfType("bool")).Return(pmock, nil)
+	smock.On("NewConsumer", src.GetName(), src.GetName(), src.GetOptions()["Offset"], int(src.GetPrefetchCount()), mock.Anything, mock.AnythingOfType("bool")).Return(pmock, nil)
 	smock.On("StoreOffset", src.GetName(), src.GetName(), mock.Anything).Return(nil)
 	oldNewStreamConn := NewStreamConn
 	NewStreamConn = func(string, string, *tls.Config) streamConnectionShim {
@@ -747,7 +753,7 @@ func Test_streamSubscribe(t *testing.T) {
 		smock.On("Connect").Return(nil)
 		smock.On("IsClosed").Return(false)
 		smock.On("DeclareStream").Return(nil)
-		smock.On("NewConsumer", src.GetName(), subt.consumerGroupCalled, "0", mock.Anything, mock.AnythingOfType("bool")).Return(pmock, nil)
+		smock.On("NewConsumer", src.GetName(), subt.consumerGroupCalled, "0", int(src.GetPrefetchCount()), mock.Anything, mock.AnythingOfType("bool")).Return(pmock, nil)
 
 		NewStreamConn = func(string, string, *tls.Config) streamConnectionShim {
 			return smock
@@ -1124,7 +1130,7 @@ func Test_StreamRetry(t *testing.T) {
 
 	pmock := &streamConsumerMock{}
 	pmock.On("Close").Return(nil)
-	smock.On("NewConsumer", src.GetName(), src.GetName(), src.GetOptions()[offsetOption], mock.Anything, mock.AnythingOfType("bool")).Return(pmock, nil)
+	smock.On("NewConsumer", src.GetName(), src.GetName(), src.GetOptions()[offsetOption], int(src.GetPrefetchCount()), mock.Anything, mock.AnythingOfType("bool")).Return(pmock, nil)
 	oldNewStreamConn := NewStreamConn
 	NewStreamConn = func(string, string, *tls.Config) streamConnectionShim {
 		return smock

@@ -6,6 +6,7 @@ package amqp091
 import (
 	"crypto/tls"
 	"fmt"
+	"strconv"
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
@@ -28,6 +29,26 @@ func amqpConfig(connName string, tlsCfg *tls.Config) amqp.Config {
 		Properties:      properties,
 	}
 	return cfg
+}
+
+// addReceivedTimestampHeader stamps timestamp_in_ms on LavinMQ deliveries.
+// RabbitMQ deployments set the header with the set_header_timestamp message
+// interceptor; LavinMQ has no message interceptors, so stamp it here instead.
+// An existing header (from the interceptor) is never overwritten.
+func (bd *BrokerDetails) addReceivedTimestampHeader(headers map[string]string) {
+	if _, ok := headers[timeStampInMSHeaderName]; ok || !bd.brokerIsLavinMQ() {
+		return
+	}
+	headers[timeStampInMSHeaderName] = strconv.FormatInt(time.Now().UnixMilli(), 10)
+}
+
+// serverProductFromProperties extracts the broker product name (for example
+// "RabbitMQ" or "LavinMQ") from the AMQP connection handshake properties.
+func serverProductFromProperties(props amqp.Table) string {
+	if product, ok := props["product"].(string); ok {
+		return product
+	}
+	return ""
 }
 
 func toAmqpTable(at amqp091Table) amqp.Table {
@@ -67,6 +88,12 @@ func fromAmqpMessage(del amqp.Delivery) amqp091Message {
 	msg.Body = del.Body
 	msg.DeliveryMode = int(del.DeliveryMode)
 	msg.Headers = fromAmqpTable(del.Headers)
+	if msg.Headers == nil {
+		// LavinMQ drops empty header tables, so a delivered message can
+		// have nil Headers where RabbitMQ round-trips an empty table.
+		// Callers assign tracing/retry headers into this map.
+		msg.Headers = make(amqp091Table)
+	}
 	msg.ContentType = del.ContentType
 	msg.ContentEncoding = del.ContentEncoding
 	msg.DeliveryTag = del.DeliveryTag

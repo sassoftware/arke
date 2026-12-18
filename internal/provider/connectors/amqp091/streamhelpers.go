@@ -23,6 +23,14 @@ const maxConsumers = 10
 const port = 5552
 const poolKeyName = "PoolName"
 
+// Stream offset names accepted in source Offset options.
+const (
+	streamOffsetFirst    = "first"
+	streamOffsetContinue = "continue"
+	streamOffsetLast     = "last"
+	streamOffsetNext     = "next"
+)
+
 // NewStreamConnection Create a new streamConnection object with a connection string and tls config
 func NewStreamConnection(connStr string, clientIdentifier string, tlsCfg *tls.Config) streamConnectionShim {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -98,10 +106,10 @@ func fromStreamHeaders(orig map[string]interface{}) map[string]string {
 
 func toStreamOffset(offset string, lastOffset int64) (stream.OffsetSpecification, error) {
 	switch strings.ToLower(offset) {
-	case "first":
+	case streamOffsetFirst:
 		// start consuming from 0
 		return stream.OffsetSpecification{}.First(), nil
-	case "continue":
+	case streamOffsetContinue:
 		// Valid values for lastOffset:
 		// -1 : Start from the beginning of the stream
 		// 0 : We have processed only 1 message from the stream, start from 1
@@ -109,9 +117,9 @@ func toStreamOffset(offset string, lastOffset int64) (stream.OffsetSpecification
 		// message because the offset is 0 based.
 		lastOffset++
 		return stream.OffsetSpecification{}.Offset(lastOffset), nil
-	case "last":
+	case streamOffsetLast:
 		return stream.OffsetSpecification{}.Last(), nil
-	case "next", "":
+	case streamOffsetNext, "":
 		return stream.OffsetSpecification{}.Next(), nil
 	}
 	pOffset, pErr := strconv.Atoi(offset)
