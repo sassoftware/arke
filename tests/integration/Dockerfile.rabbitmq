@@ -1,4 +1,4 @@
-FROM rabbitmq:4.3-management
+FROM rabbitmq:4.4.1-management
 COPY --chmod=0755 ./docker-entrypoint-rabbit.sh /
 COPY ./rabbitmq-failover.conf /etc/rabbitmq/conf.d/01-rabbitmq.conf
 RUN rabbitmq-plugins enable --offline rabbitmq_stream rabbitmq_stream_management rabbitmq_management
