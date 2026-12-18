@@ -766,7 +766,7 @@ func (c *lavinStreamConnection) GetConsumerOffset(streamName string, consumerNam
 func (c *lavinStreamConnection) getMessage(ch *amqp.Channel, queue string) (amqp.Delivery, bool, error) {
 	return getBounded(lavinConfirmTimeout,
 		func() (amqp.Delivery, bool, error) { return ch.Get(queue, false) },
-		func() { c.discardOffsetChannel(ch) })
+		func() { c.abandonOffsetChannel(ch) })
 }
 
 func getBounded(timeout time.Duration, get func() (amqp.Delivery, bool, error), onTimeout func()) (amqp.Delivery, bool, error) {
@@ -800,16 +800,20 @@ func (c *lavinStreamConnection) resetAckGuard(streamName string, consumerName st
 	c.offsetMu.Unlock()
 }
 
-// discardOffsetChannel forgets the offset channel and closes it, so a pending
-// RPC on it fails. The broker requeues the unacked delivery it was holding.
-// The caller holds offsetIOMu, so only offsetMu is taken here.
-func (c *lavinStreamConnection) discardOffsetChannel(ch *amqp.Channel) {
+// abandonOffsetChannel forgets the offset channel and closes it on its own
+// goroutine, so a caller that is already giving up on this channel never
+// blocks in the unbounded channel.close RPC. The broker requeues the unacked
+// delivery when the channel finally goes away. The caller holds offsetIOMu,
+// so only offsetMu is taken here.
+// shortcut: the close goroutine lives until the broker answers or the 10s
+// heartbeat tears the connection down; upgrade if a hard bound is needed.
+func (c *lavinStreamConnection) abandonOffsetChannel(ch *amqp.Channel) {
 	c.offsetMu.Lock()
 	if c.offsetCh == ch {
 		c.offsetCh = nil
 	}
 	c.offsetMu.Unlock()
-	_ = ch.Close()
+	go func() { _ = ch.Close() }()
 }
 
 func (c *lavinStreamConnection) GetStreamOffset(streamName string) (int64, error) {
