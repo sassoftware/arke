@@ -210,6 +210,7 @@ jobs:
       ARKE_RATE_LIMIT_BUCKET_SIZE: "20"
       ARKE_RATE_LIMIT_REFILL_SECONDS: "10"
       ARKE_RATE_LIMIT_MAX_AGE_STALE_CLIENTS: "600"
+      ARKE_LOG_LEVEL: "debug"
       ARKE_LOG_DEBUG_LIMIT_METHODS: "true"
     steps:
       - name: Checkout repository
@@ -234,15 +235,22 @@ jobs:
           stream.listeners.tcp.1 = 5552
           EOF
           echo "127.0.0.1 rabbitmq" | sudo tee -a /etc/hosts >/dev/null
-          docker run -d --name rabbitmq --hostname rabbitmq --entrypoint rabbitmq-server -p 127.0.0.1:5672:5672 -p 127.0.0.1:5552:5552 -p 127.0.0.1:15672:15672 -v /tmp/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro -v /tmp/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro rabbitmq:${{ env.RABBITMQ_VERSION }}-management
+          docker run -d --name rabbitmq --hostname rabbitmq --entrypoint rabbitmq-server -p 127.0.0.1:5672:5672 -p 127.0.0.1:5552:5552 -p 127.0.0.1:15672:15672 -v /tmp/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro -v /tmp/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro -v "$PWD/tests/integration/rabbitmq-failover.conf:/etc/rabbitmq/conf.d/01-rabbitmq-failover.conf:ro" rabbitmq:${{ env.RABBITMQ_VERSION }}-management
           # Wait for the stream and management listeners the suite uses, not
-          # just the Erlang node.
+          # just the Erlang node. The management API answers 401 without
+          # credentials, so accept 200 or 401 and reject anything else.
+          mgmt_ready() {
+            case "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:15672/api/overview)" in
+              200 | 401) return 0 ;;
+              *) return 1 ;;
+            esac
+          }
           for _ in $(seq 1 60); do
-            (echo >/dev/tcp/127.0.0.1/5552) 2>/dev/null && curl -s -o /dev/null http://127.0.0.1:15672/api/overview && break
+            (echo >/dev/tcp/127.0.0.1/5552) 2>/dev/null && mgmt_ready && break
             sleep 2
           done
           (echo >/dev/tcp/127.0.0.1/5552) 2>/dev/null
-          curl -s -o /dev/null http://127.0.0.1:15672/api/overview
+          mgmt_ready
 
       - name: Start arke
         run: |
@@ -260,7 +268,6 @@ jobs:
           ARKE_BROKER_HOSTNAME: 127.0.0.1
           ARKE_BROKER_PORT: "5672"
           ARKE_BROKER_ADMIN_PORT: "15672"
-          GOFLAGS: -mod=mod
         run: |
           go test -count=1 -timeout 12m -tags=integration -v .
 
