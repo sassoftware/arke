@@ -295,29 +295,6 @@ Arke uses the `MessageConsumed` fields this way:
 | Retry later                               | `Uuid=<message uuid>, Nack=true, RequeueDelay>0` | Calls `Retry` with the delay in seconds                             |
 | Dead-letter on failure                    | `Nack=true` and source has `DeadLetterAddress`   | Arke attempts `DeadLetter`, then falls back to `Nack` if that fails |
 
-RabbitMQ AMQP 1.0 maps an immediate Nack to a requeue disposition with
-`delivery-failed=true`, so the broker can redeliver the message. Delayed retries
-use the AMQP 1.0 per-message delay disposition; if that attempt fails, Arke
-requeues the original delivery. Broker-side delay requires a RabbitMQ 4.3+
-quorum queue with delayed retry enabled; queues on older brokers, classic
-queues, and existing quorum queues that reject the setting fall back to
-immediate requeue. This is an intentional difference from the AMQP 0.9.1
-immediate Nack behavior.
-
-When RabbitMQ reports a delivery timeout, Arke recreates that consumer link
-instead of issuing another settlement from the asynchronous timeout callback.
-The callback can race with an application Ack/Nack for the same delivery;
-closing the link avoids a duplicate disposition and lets RabbitMQ redeliver
-remaining unsettled deliveries. Other unsettled messages on that link may also
-be redelivered, consistent with at-least-once delivery.
-
-RabbitMQ Stream has no per-message delayed-retry disposition, so delayed Retry
-is not implemented for stream deliveries. Immediate Nack replays by recreating
-the stream consumer from the earliest uncommitted offset. Because the stream
-checkpoint is ordered, later messages may also be redelivered; consumers should
-handle this at-least-once replay idempotently. Concurrent Nacks in one consumer
-generation coalesce to the earliest failed offset.
-
 ### 5. Handle `declare_only` when you only want provisioning
 
 If `Source.DeclareOnly` is `true`, Arke declares the source and bindings but
