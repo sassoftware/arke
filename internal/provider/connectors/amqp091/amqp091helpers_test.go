@@ -4,6 +4,7 @@
 package amqp091
 
 import (
+	"crypto/tls"
 	"strings"
 	"sync"
 	"testing"
@@ -61,17 +62,29 @@ func TestGetStreamConnectionLavinMQ(t *testing.T) {
 		Host: "127.0.0.1", Port: 1,
 		Credentials: &pb.Credentials{Username: guestCredential, Password: guestCredential},
 	}
+	oldNewLavin := NewLavinStreamConnection
+	oldNewStream := NewStreamConn
+	t.Cleanup(func() {
+		NewLavinStreamConnection = oldNewLavin
+		NewStreamConn = oldNewStream
+	})
+	lavinCalled := false
+	NewLavinStreamConnection = func(b *BrokerDetails) streamConnectionShim {
+		lavinCalled = true
+		return oldNewLavin(b)
+	}
+	NewStreamConn = func(string, string, *tls.Config) streamConnectionShim {
+		t.Error("RabbitMQ stream constructor used for a LavinMQ broker")
+		return &lavinStreamConnection{}
+	}
 	// LavinMQ gets an AMQP-backed stream connection; dialing an
 	// unreachable broker fails with a connect error, not "not supported".
 	err := prov.getStreamConnection(bd)
 	require.NotNil(t, err)
+	assert.True(t, lavinCalled, "LavinMQ branch must construct the LavinMQ connection")
 	assert.Contains(t, err.GetMessage(), "failed to create stream connection")
 	assert.NotContains(t, err.GetMessage(), "not supported")
 	assert.Nil(t, bd.StreamConnection)
-
-	conn := NewLavinStreamConnection(bd)
-	_, isLavin := conn.(*lavinStreamConnection)
-	assert.True(t, isLavin)
 }
 
 func TestLavinStreamConsumeArgs(t *testing.T) {
@@ -151,6 +164,18 @@ func TestGetStreamConnectionLavinMQRebuildsClosedConnection(t *testing.T) {
 	require.NotNil(t, err)
 	assert.Contains(t, err.GetMessage(), "failed to create stream connection")
 	assert.Nil(t, bd.StreamConnection)
+}
+
+func TestLavinOffsetErrorsOnClosedConnection(t *testing.T) {
+	conn := &lavinStreamConnection{closed: true}
+	err := conn.StoreOffset("s", "c", 1)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), errMsgConnectionClosed)
+
+	_, err = conn.GetConsumerOffset("s", "c")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), errMsgConnectionClosed)
+	assert.NotErrorIs(t, err, errOffsetNotFound)
 }
 
 type fakeAcknowledger struct{}

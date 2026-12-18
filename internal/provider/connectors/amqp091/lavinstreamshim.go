@@ -50,6 +50,10 @@ const lavinStreamOffsetArg = "x-stream-offset"
 // Matches the RabbitMQ stream client's error text; tests assert on it.
 var errOffsetNotFound = errors.New("Offset not found") //nolint:staticcheck // error text must match RabbitMQ stream client
 
+// lavinConfirmTimeout bounds publisher and offset confirm waits, matching the
+// RabbitMQ stream producer's confirmation timeout.
+const lavinConfirmTimeout = 5 * time.Second
+
 type lavinStreamConnection struct {
 	connStr          string
 	tlsCfg           *tls.Config
@@ -60,9 +64,13 @@ type lavinStreamConnection struct {
 	closed     bool
 	publishers map[string][]*lavinStreamPublisher
 
-	offsetMu  sync.Mutex
-	offsetCh  *amqp.Channel
-	offsetMax map[string]int64
+	offsetMu sync.Mutex
+	// offsetIOMu serializes offset channel RPCs so offsetMu is never held
+	// across a broker round trip.
+	offsetIOMu     sync.Mutex
+	offsetCh       *amqp.Channel
+	offsetMax      map[string]int64
+	offsetDeclared map[string]bool
 }
 
 type lavinStreamPublisher struct {
@@ -87,8 +95,10 @@ type lavinStreamStatus struct {
 }
 
 // NewLavinStreamConnection creates a stream connection backed by AMQP
-// stream queues on a LavinMQ broker.
-func NewLavinStreamConnection(bd *BrokerDetails) streamConnectionShim {
+// stream queues on a LavinMQ broker. Swappable in tests like NewStreamConn.
+var NewLavinStreamConnection = newLavinStreamConnection
+
+func newLavinStreamConnection(bd *BrokerDetails) streamConnectionShim {
 	cf := bd.connectionConfig
 	scheme := "amqp"
 	if bd.tlsEnabled {
@@ -248,7 +258,7 @@ func (c *lavinStreamConnection) PutPublisher(confirm bool, publisher streamPubli
 	c.publishers[key] = append(c.publishers[key], pub)
 }
 
-func (p *lavinStreamPublisher) Publish(msg streamMessage) error {
+func (p *lavinStreamPublisher) Publish(ctx context.Context, msg streamMessage) error {
 	compressedMsg, err := compressMessage(msg)
 	if err == nil {
 		msg = compressedMsg
@@ -278,18 +288,24 @@ func (p *lavinStreamPublisher) Publish(msg streamMessage) error {
 		Timestamp:       time.Now(),
 	}
 
+	ctx, cancel := context.WithTimeout(ctx, lavinConfirmTimeout)
+	defer cancel()
 	if p.pcChan == nil {
-		return p.ch.PublishWithContext(context.Background(), "", p.streamName, false, false, pub)
+		return p.ch.PublishWithContext(ctx, "", p.streamName, false, false, pub)
 	}
 
 	// On publish error, return the error without queueing a status:
 	// streamPrepareAndSend already surfaces it, and a queued status
 	// would sit in the 1-slot pcChan when this publisher is pooled.
-	dc, err := p.ch.PublishWithDeferredConfirmWithContext(context.Background(), "", p.streamName, false, false, pub)
+	dc, err := p.ch.PublishWithDeferredConfirmWithContext(ctx, "", p.streamName, false, false, pub)
 	if err != nil {
 		return err
 	}
-	if !dc.Wait() {
+	confirmed, err := dc.WaitContext(ctx)
+	if err != nil {
+		return err
+	}
+	if !confirmed {
 		return errors.New("message nacked by broker")
 	}
 	p.pcChan <- lavinStreamStatus{confirmed: true, publishingID: msg.PublishID, msg: toStreamMessage(msg)}
@@ -328,7 +344,7 @@ func (s lavinStreamStatus) GetMessage() message.StreamMessage {
 	return s.msg
 }
 
-func (c *lavinStreamConnection) NewConsumer(streamName string, consumerName string, offset string, handler stream.MessagesHandler, singleActive bool) (streamConsumerShim, error) {
+func (c *lavinStreamConnection) NewConsumer(streamName string, consumerName string, offset string, prefetch int, handler stream.MessagesHandler, singleActive bool) (streamConsumerShim, error) {
 	// LavinMQ stream queues have no single-active-consumer support; the
 	// consumer name (group) still keys the stored offset.
 	_ = singleActive
@@ -351,6 +367,16 @@ func (c *lavinStreamConnection) NewConsumer(streamName string, consumerName stri
 
 	ch, err := c.channel()
 	if err != nil {
+		return nil, err
+	}
+	// Without a QoS window the broker pushes the whole stream backlog into
+	// amqp091-go's unbounded consumer buffer while the handler waits on the
+	// arke latch.
+	if prefetch < 1 {
+		prefetch = 1
+	}
+	if err := ch.Qos(prefetch, 0, false); err != nil {
+		_ = ch.Close()
 		return nil, err
 	}
 	msgs, err := ch.Consume(streamName, consumerName, false, false, false, false, args)
@@ -586,59 +612,90 @@ func (c *lavinStreamConnection) offsetChannel() (*amqp.Channel, error) {
 }
 
 func (c *lavinStreamConnection) dropOffsetChannel() {
+	c.offsetIOMu.Lock()
+	defer c.offsetIOMu.Unlock()
 	c.offsetMu.Lock()
-	defer c.offsetMu.Unlock()
-	if c.offsetCh != nil {
-		_ = c.offsetCh.Close()
-		c.offsetCh = nil
+	ch := c.offsetCh
+	c.offsetCh = nil
+	c.offsetMu.Unlock()
+	if ch != nil {
+		_ = ch.Close()
 	}
 }
 
-func (c *lavinStreamConnection) StoreOffset(streamName string, consumerName string, offset int64) error {
-	util.Logger.Tracef("StoreOffset (%s)(%s)(%d)", consumerName, streamName, offset)
-	ch, err := c.offsetChannel()
-	if err != nil {
-		return err
-	}
-
+func (c *lavinStreamConnection) declareOffsetQueue(ch *amqp.Channel, queue string) error {
 	c.offsetMu.Lock()
-	defer c.offsetMu.Unlock()
-
-	queue := lavinOffsetQueueName(streamName, consumerName)
-	// Acks are processed concurrently; a stale store must not overwrite a
-	// newer offset. RabbitMQ Streams records offsets in arrival order.
-	if maxSeen, ok := c.offsetMax[queue]; ok && offset < maxSeen {
+	declared := c.offsetDeclared[queue]
+	c.offsetMu.Unlock()
+	if declared {
 		return nil
 	}
 	if _, err := ch.QueueDeclare(queue, true, false, false, false, lavinOffsetQueueArgs()); err != nil {
 		return err
 	}
-	dc, err := ch.PublishWithDeferredConfirmWithContext(context.Background(), "", queue, false, false,
+	c.offsetMu.Lock()
+	if c.offsetDeclared == nil {
+		c.offsetDeclared = make(map[string]bool)
+	}
+	c.offsetDeclared[queue] = true
+	c.offsetMu.Unlock()
+	return nil
+}
+
+func (c *lavinStreamConnection) StoreOffset(streamName string, consumerName string, offset int64) error {
+	util.Logger.Tracef("StoreOffset (%s)(%s)(%d)", consumerName, streamName, offset)
+	c.offsetIOMu.Lock()
+	defer c.offsetIOMu.Unlock()
+	ch, err := c.offsetChannel()
+	if err != nil {
+		return err
+	}
+
+	queue := lavinOffsetQueueName(streamName, consumerName)
+	// Acks are processed concurrently; a stale store must not overwrite a
+	// newer offset. RabbitMQ Streams records offsets in arrival order.
+	c.offsetMu.Lock()
+	maxSeen, seen := c.offsetMax[queue]
+	c.offsetMu.Unlock()
+	if seen && offset < maxSeen {
+		return nil
+	}
+	if err := c.declareOffsetQueue(ch, queue); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), lavinConfirmTimeout)
+	defer cancel()
+	dc, err := ch.PublishWithDeferredConfirmWithContext(ctx, "", queue, false, false,
 		amqp.Publishing{Body: []byte(strconv.FormatInt(offset, 10)), DeliveryMode: amqp.Persistent})
 	if err != nil {
 		return err
 	}
-	if !dc.Wait() {
+	confirmed, err := dc.WaitContext(ctx)
+	if err != nil {
+		return err
+	}
+	if !confirmed {
 		return errors.New("offset store publish not confirmed")
 	}
+	c.offsetMu.Lock()
 	if c.offsetMax == nil {
 		c.offsetMax = make(map[string]int64)
 	}
 	c.offsetMax[queue] = offset
+	c.offsetMu.Unlock()
 	return nil
 }
 
 func (c *lavinStreamConnection) GetConsumerOffset(streamName string, consumerName string) (int64, error) {
+	c.offsetIOMu.Lock()
+	defer c.offsetIOMu.Unlock()
 	ch, err := c.offsetChannel()
 	if err != nil {
 		return 0, err
 	}
 
-	c.offsetMu.Lock()
-	defer c.offsetMu.Unlock()
-
 	queue := lavinOffsetQueueName(streamName, consumerName)
-	if _, err := ch.QueueDeclare(queue, true, false, false, false, lavinOffsetQueueArgs()); err != nil {
+	if err := c.declareOffsetQueue(ch, queue); err != nil {
 		return 0, err
 	}
 	// Read without consuming: hold the delivery unacked, publish the same
@@ -657,23 +714,32 @@ func (c *lavinStreamConnection) GetConsumerOffset(streamName string, consumerNam
 		_ = delivery.Ack(false) // discard the corrupt record
 		return 0, errOffsetNotFound
 	}
-	dc, err := ch.PublishWithDeferredConfirmWithContext(context.Background(), "", queue, false, false,
+	ctx, cancel := context.WithTimeout(context.Background(), lavinConfirmTimeout)
+	defer cancel()
+	dc, err := ch.PublishWithDeferredConfirmWithContext(ctx, "", queue, false, false,
 		amqp.Publishing{Body: delivery.Body, DeliveryMode: amqp.Persistent})
 	if err != nil {
 		_ = delivery.Reject(true)
 		return 0, err
 	}
-	if !dc.Wait() {
+	confirmed, err := dc.WaitContext(ctx)
+	if err != nil {
+		_ = delivery.Reject(true)
+		return 0, err
+	}
+	if !confirmed {
 		_ = delivery.Reject(true)
 		return 0, errors.New("offset restore publish not confirmed")
 	}
 	_ = delivery.Ack(false)
+	c.offsetMu.Lock()
 	if c.offsetMax == nil {
 		c.offsetMax = make(map[string]int64)
 	}
 	if maxSeen, ok := c.offsetMax[queue]; !ok || offset > maxSeen {
 		c.offsetMax[queue] = offset
 	}
+	c.offsetMu.Unlock()
 	return offset, nil
 }
 

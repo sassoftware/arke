@@ -1296,8 +1296,8 @@ func (prov *amqp091provider) streamSubscribe(ctx context.Context, bd *BrokerDeta
 	if strConnErr != nil {
 		return strConnErr
 	}
-
-	if bd.StreamConnection.IsClosed() {
+	conn := bd.streamConnection()
+	if conn == nil || conn.IsClosed() {
 		return &pb.Error{Message: errMsgConnectionClosed}
 	}
 
@@ -1319,7 +1319,7 @@ func (prov *amqp091provider) streamSubscribe(ctx context.Context, bd *BrokerDeta
 		_ = prov.declareExchange(source.GetAddress(), bd)
 	}
 
-	dErr := bd.StreamConnection.DeclareStream(source.GetName(), ttl)
+	dErr := conn.DeclareStream(source.GetName(), ttl)
 	if dErr != nil {
 		return &pb.Error{IsFatal: true, Message: fmt.Sprintf("failed to declare stream: %s", dErr.Error())}
 	}
@@ -1385,7 +1385,7 @@ func (prov *amqp091provider) streamSubscribe(ctx context.Context, bd *BrokerDeta
 				consumerOffset := ctx.Consumer.GetOffset()
 				util.Logger.Tracef("Ack of message(%s) on stream %s%s with offset %d", messageUUID, ctx.Consumer.GetStreamName(), consumerGroup, consumerOffset)
 
-				offsetErr := bd.StreamConnection.StoreOffset(source.GetName(), consumerName, consumerOffset)
+				offsetErr := conn.StoreOffset(source.GetName(), consumerName, consumerOffset)
 				if offsetErr != nil {
 					util.Logger.Debugf("Ack of message(%s) on stream %s%s failed : %s", messageUUID, ctx.Consumer.GetStreamName(), consumerGroup, offsetErr.Error())
 				}
@@ -1403,7 +1403,7 @@ func (prov *amqp091provider) streamSubscribe(ctx context.Context, bd *BrokerDeta
 		atomic.AddInt64(&bd.consumed, 1)
 	}
 
-	consumer, consumerErr := bd.StreamConnection.NewConsumer(source.GetName(), consumerName, offset, handleMessages, source.GetSingleActiveConsumer())
+	consumer, consumerErr := conn.NewConsumer(source.GetName(), consumerName, offset, int(source.GetPrefetchCount()), handleMessages, source.GetSingleActiveConsumer())
 	if consumerErr != nil {
 		return &pb.Error{Message: consumerErr.Error()}
 	}
@@ -1471,8 +1471,12 @@ func (prov *amqp091provider) disconnectClientByIdentifier(clientIdentifier strin
 		_ = bd.Connection.Close()
 	}
 
-	if bd.StreamConnection != nil {
-		_ = bd.StreamConnection.Close()
+	bd.streamConnMu.Lock()
+	conn := bd.StreamConnection
+	bd.StreamConnection = nil
+	bd.streamConnMu.Unlock()
+	if conn != nil {
+		_ = conn.Close()
 	}
 	prov.connections.Delete(clientIdentifier)
 
@@ -1629,8 +1633,8 @@ func (prov *amqp091provider) publishOneStream(ctx context.Context, msg *pb.Messa
 	if strConnErr != nil {
 		return strConnErr
 	}
-
-	if bd.StreamConnection.IsClosed() {
+	conn := bd.streamConnection()
+	if conn == nil || conn.IsClosed() {
 		return &pb.Error{Message: errMsgConnectionClosed}
 	}
 
@@ -1638,13 +1642,22 @@ func (prov *amqp091provider) publishOneStream(ctx context.Context, msg *pb.Messa
 		return &pb.Error{Message: "PublisherName not set on message, PublisherName is required when PublishID is set"}
 	}
 
-	publisher := bd.StreamConnection.GetPublisher(msg.GetAddress().GetName(), msg.GetPublisherName(), msg.GetConfirm())
+	publisher := conn.GetPublisher(msg.GetAddress().GetName(), msg.GetPublisherName(), msg.GetConfirm())
 	if publisher == nil {
 		return &pb.Error{Message: "connected to broker, but failed to create a stream publisher"}
 	}
-	defer bd.StreamConnection.PutPublisher(msg.GetConfirm(), publisher)
+	defer conn.PutPublisher(msg.GetConfirm(), publisher)
 
 	return prov.streamPrepareAndSend(ctx, msg, bd, publisher)
+}
+
+// streamConnection returns the current stream connection under the same lock
+// getStreamConnection uses to rebuild it, so readers never observe a torn or
+// half-initialized value.
+func (bd *BrokerDetails) streamConnection() streamConnectionShim {
+	bd.streamConnMu.Lock()
+	defer bd.streamConnMu.Unlock()
+	return bd.StreamConnection
 }
 
 func (prov *amqp091provider) getStreamConnection(bd *BrokerDetails) *pb.Error {
@@ -1749,7 +1762,7 @@ func (prov *amqp091provider) streamPrepareAndSend(ctx context.Context, msg *pb.M
 	strMsg := streamMessage{Body: msg.GetBody()}
 	strMsg.Headers = msg.GetHeaders()
 	strMsg.PublishID = msg.GetPublishId()
-	err := publisher.Publish(strMsg)
+	err := publisher.Publish(ctx, strMsg)
 	span.AddEvent("message published to stream")
 
 	if err != nil {
@@ -1829,14 +1842,22 @@ func (bd *BrokerDetails) updateCurrentOffsetStat(source *pb.Source, stats *pb.So
 		stats.Error = cErr
 		return
 	}
+	conn := bd.streamConnection()
+	if conn == nil {
+		return
+	}
 	// Ignore the error here, we will get an error if we have never stored
 	// an offset (aka. never consumed)
-	consumerOffset, _ := bd.StreamConnection.GetConsumerOffset(source.GetName(), consumerName)
+	consumerOffset, _ := conn.GetConsumerOffset(source.GetName(), consumerName)
 	stats.CurrentOffset = consumerOffset
 }
 
 func (bd *BrokerDetails) updateStreamOffsetStat(source *pb.Source, stats *pb.SourceStats) {
-	streamOffset, err := bd.StreamConnection.GetStreamOffset(source.GetName())
+	conn := bd.streamConnection()
+	if conn == nil {
+		return
+	}
+	streamOffset, err := conn.GetStreamOffset(source.GetName())
 	if err != nil {
 		stats.Error = &pb.Error{
 			Message: err.Error(),
