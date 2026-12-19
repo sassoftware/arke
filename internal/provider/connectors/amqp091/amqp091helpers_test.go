@@ -334,6 +334,7 @@ func TestLavinOffsetAbandonedQueueIsRefused(t *testing.T) {
 	for _, refused := range []error{getErr, storeErr} {
 		require.Error(t, refused)
 		assert.Contains(t, refused.Error(), "still settling")
+		assert.ErrorIs(t, refused, errOffsetSettling)
 		// Client-facing: no internal queue name.
 		assert.NotContains(t, refused.Error(), queue)
 		assert.NotContains(t, refused.Error(), lavinOffsetQueuePrefix)
@@ -559,6 +560,136 @@ func TestLavinStoredOffsetKeepsNewerPendingOffset(t *testing.T) {
 				assert.Contains(t, conn.offsetPending, queue)
 			} else {
 				assert.NotContains(t, conn.offsetPending, queue)
+			}
+		})
+	}
+}
+
+func TestLavinPrefetchClamp(t *testing.T) {
+	tests := []struct{ in, want int }{
+		{-5, 1},
+		{0, 1},
+		{1, 1},
+		{5, 5},
+		{65535, 65535},
+		{65536, 65535},
+		{100000, 65535},
+	}
+	for _, tt := range tests {
+		assert.Equal(t, tt.want, lavinPrefetch(tt.in), "prefetch %d", tt.in)
+	}
+}
+
+// NewConsumer must clear the per-queue ack guard so a re-subscribe with an
+// explicit lower offset is not silently dropped.
+func TestLavinNewConsumerClearsAckGuard(t *testing.T) {
+	origGet := lavinGetConsumerOffset
+	lavinGetConsumerOffset = func(*lavinStreamConnection, string, string) (int64, error) {
+		return 5, nil
+	}
+	t.Cleanup(func() { lavinGetConsumerOffset = origGet })
+
+	queue := lavinOffsetQueueName("s", "c")
+	conn := &lavinStreamConnection{offsetMax: map[string]int64{queue: 50}}
+	_, err := conn.NewConsumer("s", "c", streamOffsetContinue, 4, func(stream.ConsumerContext, *streamamqp.Message) {}, false)
+	// No broker connection, so this stops at channel creation; the guard is
+	// already cleared by then.
+	require.Error(t, err)
+	assert.NotContains(t, conn.offsetMax, queue)
+}
+
+// A get timeout must arm the queue as abandoned through the production
+// getMessage path, refuse reads while the abandoned channel closes, and clear
+// the flag once the close returns.
+func TestLavinGetConsumerOffsetTimeoutArmsAbandonedQueue(t *testing.T) {
+	origTimeout, origGet, origClose := lavinOffsetReadTimeout, lavinChannelGet, lavinChannelClose
+	lavinOffsetReadTimeout = 20 * time.Millisecond
+	getBlocked := make(chan struct{})
+	getRelease := make(chan struct{})
+	lavinChannelGet = func(*amqp.Channel, string) (amqp.Delivery, bool, error) {
+		close(getBlocked)
+		<-getRelease
+		return amqp.Delivery{}, false, nil
+	}
+	closeStarted := make(chan struct{})
+	closeRelease := make(chan struct{})
+	lavinChannelClose = func(*amqp.Channel) error {
+		close(closeStarted)
+		<-closeRelease
+		return nil
+	}
+	t.Cleanup(func() {
+		lavinOffsetReadTimeout, lavinChannelGet, lavinChannelClose = origTimeout, origGet, origClose
+		close(getRelease)
+	})
+
+	queue := lavinOffsetQueueName("s", "c")
+	conn := &lavinStreamConnection{
+		offsetCh:       &amqp.Channel{},
+		offsetDeclared: map[string]bool{queue: true},
+	}
+
+	_, err := conn.GetConsumerOffset("s", "c")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "timed out")
+	<-getBlocked
+	<-closeStarted
+
+	// While the abandoned channel has not closed, reads are refused.
+	assert.True(t, conn.offsetAbandonedQueue(queue))
+	_, err = conn.GetConsumerOffset("s", "c")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "still settling")
+
+	close(closeRelease)
+	require.Eventually(t, func() bool { return !conn.offsetAbandonedQueue(queue) },
+		2*time.Second, 5*time.Millisecond, "the flag must clear once the close returns")
+}
+
+// A retry must stop when Close has run, instead of publishing after teardown.
+func TestLavinRetryStopsAfterClose(t *testing.T) {
+	origDelay := lavinDeferredRetryDelay
+	lavinDeferredRetryDelay = 10 * time.Millisecond
+	t.Cleanup(func() { lavinDeferredRetryDelay = origDelay })
+
+	queue := lavinOffsetQueueName("s", "c")
+	conn := &lavinStreamConnection{
+		closed:        true,
+		offsetPending: map[string]lavinPendingOffset{queue: {streamName: "s", offset: 9}},
+	}
+	calls := 0
+	conn.retryDeferredStore(queue, func(string, int64) error {
+		calls++
+		return nil
+	})
+	assert.Zero(t, calls)
+	assert.Contains(t, conn.offsetPending, queue)
+}
+
+// Stats must report a real consumer offset read error instead of offset 0, and
+// still report 0 for a consumer that has never stored an offset.
+func TestCurrentOffsetStatReportsErrors(t *testing.T) {
+	tests := []struct {
+		name    string
+		err     error
+		wantErr bool
+	}{
+		{"never consumed", errOffsetNotFound, false},
+		{"settling", offsetSettlingError("s", "s"), true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			smock := &streamConnectionMock{}
+			smock.On("GetConsumerOffset", "s", "s").Return(0, tt.err)
+			bd := &BrokerDetails{StreamConnection: smock}
+			stats := &pb.SourceStats{}
+			bd.updateCurrentOffsetStat(&pb.Source{Name: "s"}, stats)
+			if tt.wantErr {
+				require.NotNil(t, stats.GetError())
+				assert.Contains(t, stats.GetError().GetMessage(), "still settling")
+			} else {
+				assert.Nil(t, stats.GetError())
+				assert.Equal(t, int64(0), stats.CurrentOffset)
 			}
 		})
 	}

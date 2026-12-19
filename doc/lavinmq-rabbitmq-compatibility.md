@@ -163,13 +163,23 @@ AMQP 0-9-1:
   acks cannot rewind an offset. `GetConsumerOffset` reads it
   back (basic.get + republish) and returns the exact
   `Offset not found` error text the RabbitMQ client produces,
-  which stats handling and tests assert on.
+  which stats handling and tests assert on. A `basic.get` that
+  does not answer within 5s abandons the offset channel and
+  marks that queue *settling*: `GetConsumerOffset` and
+  `StoreOffset` refuse the queue with a retryable
+  "is still settling ... please retry" error until the
+  abandoned channel closes, and the newest refused ack offset
+  is kept and stored by that close (retried up to 3 times
+  after a failure). If the connection goes away first the
+  deferred offset is dropped, so reconnect replays that span
+  instead of skipping it.
   `GetStreamOffset` passive-declares the stream queue and
   returns `messages - 1`.
 - **Ack semantics.** The AMQP delivery is acked once the
   handler accepts it; the durable resume position is arke's
-  stored offset, written when the client acks. Stream messages
-  are never removed by acking on either broker. If the shim's
+  stored offset, written when the client acks (or slightly
+  later while a timed-out offset read settles, see Offsets).
+  Stream messages are never removed by acking on either broker. If the shim's
   AMQP connection closes (broker restart, TCP drop), the next
   stream call rebuilds the stream connection and publishers are
   recreated on demand. A dead consumer signals closure, the
@@ -231,7 +241,14 @@ These are recorded as `shortcut:` comments in
    `x-acquired-count` header (`ARKE_MAX_ACQUIRED_COUNT`,
    default 20). Whether LavinMQ classic queues set this header
    was not verified; if absent, the cap never triggers there.
-8. **Not verified:** broker failover and clustering on either
+8. **A stuck offset read parks its channel for the life of
+   the connection.** The abandoned-channel close has no hard
+   bound: a broker that keeps heartbeating but never answers
+   the wedged `basic.get` keeps that close goroutine parked,
+   its offset record unacked, and that queue refused as
+   settling until the connection goes away. Repeated timeouts
+   add one parked goroutine each until then.
+9. **Not verified:** broker failover and clustering on either
    broker, multi-node LavinMQ, and exclusive-queue semantics
    (`TestProduceManyConsumeManyExclusive` is skipped on both
    brokers). MQTT, federation, and other LavinMQ features are

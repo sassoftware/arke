@@ -1389,7 +1389,13 @@ func (prov *amqp091provider) streamSubscribe(ctx context.Context, bd *BrokerDeta
 				util.Logger.Tracef("Ack of message(%s) on stream %s%s with offset %d", messageUUID, ctx.Consumer.GetStreamName(), consumerGroup, offsetAtDelivery)
 
 				offsetErr := conn.StoreOffset(source.GetName(), consumerName, offsetAtDelivery)
-				if offsetErr != nil {
+				switch {
+				case offsetErr == nil:
+				case errors.Is(offsetErr, errOffsetSettling):
+					// The shim defers and retries these, so one Debug line per
+					// ack keeps a settling window from flooding the log.
+					util.Logger.Debugf("Ack of message(%s) on stream %s%s deferred : %s", messageUUID, ctx.Consumer.GetStreamName(), consumerGroup, offsetErr.Error())
+				default:
 					// Warn, not Debug: an offset that is not stored means a replay
 					// after reconnect, so an operator must see it.
 					util.Logger.Warn(fmt.Sprintf("Ack of message(%s) on stream %s%s failed : %s", messageUUID, ctx.Consumer.GetStreamName(), consumerGroup, offsetErr.Error()))
@@ -1852,9 +1858,14 @@ func (bd *BrokerDetails) updateCurrentOffsetStat(source *pb.Source, stats *pb.So
 		stats.Error = &pb.Error{Message: errMsgConnectionClosed}
 		return
 	}
-	// Ignore the error here, we will get an error if we have never stored
-	// an offset (aka. never consumed)
-	consumerOffset, _ := conn.GetConsumerOffset(source.GetName(), consumerName)
+	// errOffsetNotFound means we have never stored an offset (aka. never
+	// consumed), which stats report as 0. Any other error (settling, closed
+	// connection, unconfirmed restore) must not read as "never consumed".
+	consumerOffset, err := conn.GetConsumerOffset(source.GetName(), consumerName)
+	if err != nil && !errors.Is(err, errOffsetNotFound) {
+		stats.Error = &pb.Error{Message: err.Error()}
+		return
+	}
 	stats.CurrentOffset = consumerOffset
 }
 

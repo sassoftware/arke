@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/url"
 	"reflect"
@@ -49,12 +50,29 @@ const maxSeenDedupIDs = 100000
 // LavinMQ uses for stream queue offsets.
 const lavinStreamOffsetArg = "x-stream-offset"
 
-// Matches the RabbitMQ stream client's error text; tests assert on it.
-var errOffsetNotFound = errors.New("Offset not found") //nolint:staticcheck // error text must match RabbitMQ stream client
+// Shared with the RabbitMQ stream client so errors.Is matches on both paths.
+var errOffsetNotFound = stream.OffsetNotFoundError
 
 // lavinConfirmTimeout bounds publisher and offset confirm waits, matching the
 // RabbitMQ stream producer's confirmation timeout.
 const lavinConfirmTimeout = 5 * time.Second
+
+// errOffsetSettling marks a refusal while an abandoned offset queue settles.
+// The ack path defers these offsets, so it logs them below Warn.
+var errOffsetSettling = errors.New("offset settling")
+
+// Swappable in tests, which have no broker to answer the shim's RPCs.
+var (
+	lavinOffsetReadTimeout = lavinConfirmTimeout
+
+	lavinChannelGet = func(ch *amqp.Channel, queue string) (amqp.Delivery, bool, error) {
+		return ch.Get(queue, false)
+	}
+	lavinChannelClose      = func(ch *amqp.Channel) error { return ch.Close() }
+	lavinGetConsumerOffset = func(c *lavinStreamConnection, streamName string, consumerName string) (int64, error) {
+		return c.GetConsumerOffset(streamName, consumerName)
+	}
+)
 
 type lavinStreamConnection struct {
 	connStr          string
@@ -164,9 +182,12 @@ func (c *lavinStreamConnection) Close() error {
 	// Tear the AMQP connection down before waiting on offset I/O: a basic.get
 	// stuck on a slow broker is unblocked by connection shutdown, so Close()
 	// must not queue behind it.
+	// CloseDeadline bounds the close handshake; without it a broker that keeps
+	// heartbeating but never answers connection.close hangs teardown while
+	// getStreamConnection holds bd.streamConnMu.
 	var closeErr error
 	if conn != nil {
-		closeErr = conn.Close()
+		closeErr = conn.CloseDeadline(time.Now().Add(lavinConfirmTimeout))
 	}
 	for _, pool := range publishers {
 		for _, pub := range pool {
@@ -184,6 +205,14 @@ func (c *lavinStreamConnection) IsClosed() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.closed || c.conn == nil || c.conn.IsClosed()
+}
+
+// isShutdown reports whether Close has run. Unlike IsClosed it ignores a nil
+// connection, so a retry loop in tests (no connection) is not cut short.
+func (c *lavinStreamConnection) isShutdown() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.closed
 }
 
 func (c *lavinStreamConnection) channel() (*amqp.Channel, error) {
@@ -370,9 +399,12 @@ func (s lavinStreamStatus) GetMessage() message.StreamMessage {
 func (c *lavinStreamConnection) NewConsumer(streamName string, consumerName string, offset string, prefetch int, handler stream.MessagesHandler, singleActive bool) (streamConsumerShim, error) {
 	// LavinMQ stream queues have no single-active-consumer support; the
 	// consumer name (group) still keys the stored offset.
-	_ = singleActive
+	if singleActive {
+		util.Logger.Warn(fmt.Sprintf("SingleActiveConsumer is not supported on LavinMQ stream queues: stream %s consumer %s gets competing consumers",
+			streamName, consumerName))
+	}
 
-	lastOffset, err := c.GetConsumerOffset(streamName, consumerName)
+	lastOffset, err := lavinGetConsumerOffset(c, streamName, consumerName)
 	switch {
 	case err == nil:
 	case errors.Is(err, errOffsetNotFound):
@@ -399,10 +431,7 @@ func (c *lavinStreamConnection) NewConsumer(streamName string, consumerName stri
 	// Without a QoS window the broker pushes the whole stream backlog into
 	// amqp091-go's unbounded consumer buffer while the handler waits on the
 	// arke latch.
-	if prefetch < 1 {
-		prefetch = 1
-	}
-	if err := ch.Qos(prefetch, 0, false); err != nil {
+	if err := ch.Qos(lavinPrefetch(prefetch), 0, false); err != nil {
 		_ = ch.Close()
 		return nil, err
 	}
@@ -415,6 +444,20 @@ func (c *lavinStreamConnection) NewConsumer(streamName string, consumerName stri
 	consumer := &lavinStreamConsumer{ch: ch, tag: consumerName, done: make(chan struct{})}
 	go c.consumeLoop(msgs, handler, consumer)
 	return consumer, nil
+}
+
+// lavinPrefetch clamps a source prefetch to the AMQP basic.qos range: at least
+// 1 (0 means no window) and at most 65535 (the uint16 limit; values above it
+// wrap or are rejected). RabbitMQ streams ignore prefetch, so without the
+// clamp the same source would fail to subscribe only on LavinMQ.
+func lavinPrefetch(prefetch int) int {
+	if prefetch < 1 {
+		return 1
+	}
+	if prefetch > math.MaxUint16 {
+		return math.MaxUint16
+	}
+	return prefetch
 }
 
 func (c *lavinStreamConnection) consumeLoop(msgs <-chan amqp.Delivery, handler stream.MessagesHandler, consumer *lavinStreamConsumer) {
@@ -815,8 +858,8 @@ func (c *lavinStreamConnection) GetConsumerOffset(streamName string, consumerNam
 // channel wedged, so the offset channel is dropped and the pending RPC fails
 // instead of stalling subscription setup and every concurrent offset store.
 func (c *lavinStreamConnection) getMessage(ch *amqp.Channel, queue string) (amqp.Delivery, bool, error) {
-	return getBounded(lavinConfirmTimeout,
-		func() (amqp.Delivery, bool, error) { return ch.Get(queue, false) },
+	return getBounded(lavinOffsetReadTimeout,
+		func() (amqp.Delivery, bool, error) { return lavinChannelGet(ch, queue) },
 		func() { c.abandonOffsetChannel(ch, queue) })
 }
 
@@ -862,7 +905,7 @@ func (c *lavinStreamConnection) resetAckGuard(streamName string, consumerName st
 func (c *lavinStreamConnection) abandonOffsetChannel(ch *amqp.Channel, queue string) {
 	c.armAbandonedQueue(ch, queue)
 	go func() {
-		_ = ch.Close()
+		_ = lavinChannelClose(ch)
 		c.settleAbandonedQueue(queue, nil)
 	}()
 }
@@ -926,7 +969,13 @@ var (
 func (c *lavinStreamConnection) retryDeferredStore(queue string, store func(queue string, offset int64) error) {
 	var streamName string
 	for range lavinDeferredRetryAttempts {
+		if c.isShutdown() {
+			return
+		}
 		time.Sleep(lavinDeferredRetryDelay)
+		if c.isShutdown() {
+			return
+		}
 		c.offsetIOMu.Lock()
 		c.offsetMu.Lock()
 		pending, ok := c.offsetPending[queue]
@@ -973,7 +1022,21 @@ func (c *lavinStreamConnection) offsetAbandonedQueue(queue string) bool {
 // offsetSettlingError is client-facing: it names the stream and consumer group
 // and says a retry is enough, instead of leaking the internal queue name.
 func offsetSettlingError(streamName string, consumerName string) error {
-	return fmt.Errorf("offset for stream %s consumer group %s is still settling after a timed-out read, please retry", streamName, consumerName)
+	return offsetSettlingErr{streamName: streamName, consumerName: consumerName}
+}
+
+type offsetSettlingErr struct {
+	streamName   string
+	consumerName string
+}
+
+func (e offsetSettlingErr) Error() string {
+	return fmt.Sprintf("offset for stream %s consumer group %s is still settling after a timed-out read, please retry",
+		e.streamName, e.consumerName)
+}
+
+func (e offsetSettlingErr) Is(target error) bool {
+	return target == errOffsetSettling
 }
 
 func (c *lavinStreamConnection) GetStreamOffset(streamName string) (int64, error) {
