@@ -342,4 +342,10 @@ func TestLavinOffsetAbandonedQueueIsRefused(t *testing.T) {
 	pending, ok := conn.offsetPending[queue]
 	require.True(t, ok, "the refused offset must be kept for the close goroutine")
 	assert.Equal(t, int64(1), pending.offset)
+
+	// The newest refused offset wins, so the deferred store is not stale.
+	require.Error(t, conn.StoreOffset("s", "c", 5))
+	assert.Equal(t, int64(5), conn.offsetPending[queue].offset)
+	require.Error(t, conn.StoreOffset("s", "c", 3))
+	assert.Equal(t, int64(5), conn.offsetPending[queue].offset)
 }

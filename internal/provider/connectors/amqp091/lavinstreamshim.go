@@ -82,9 +82,8 @@ type lavinStreamConnection struct {
 }
 
 type lavinPendingOffset struct {
-	streamName   string
-	consumerName string
-	offset       int64
+	streamName string
+	offset     int64
 }
 
 type lavinStreamPublisher struct {
@@ -680,9 +679,14 @@ func (c *lavinStreamConnection) StoreOffset(streamName string, consumerName stri
 	// the abandoned channel closes and remember the newest refused offset: the
 	// close goroutine stores it, so acks are not silently frozen.
 	if c.offsetAbandonedQueue(queue) {
-		c.deferOffsetStore(queue, streamName, consumerName, offset)
+		c.deferOffsetStore(queue, streamName, offset)
 		return offsetSettlingError(streamName, consumerName)
 	}
+	return c.storeOffsetLocked(queue, offset)
+}
+
+// storeOffsetLocked publishes the offset record. The caller holds offsetIOMu.
+func (c *lavinStreamConnection) storeOffsetLocked(queue string, offset int64) error {
 	ch, err := c.offsetChannel()
 	if err != nil {
 		return err
@@ -846,6 +850,11 @@ func (c *lavinStreamConnection) abandonOffsetChannel(ch *amqp.Channel, queue str
 	c.offsetMu.Unlock()
 	go func() {
 		_ = ch.Close()
+		// Clear the flag and store the deferred offset in one offsetIOMu
+		// critical section: released separately, a fresh reader could restore
+		// the stale record before the newer offset lands, and the ack guard
+		// would then drop that consumer's lower acks.
+		c.offsetIOMu.Lock()
 		c.offsetMu.Lock()
 		delete(c.offsetAbandoned, queue)
 		pending, hasPending := c.offsetPending[queue]
@@ -855,16 +864,17 @@ func (c *lavinStreamConnection) abandonOffsetChannel(ch *amqp.Channel, queue str
 		// settling; otherwise the durable offset stays behind and every
 		// reconnect replays that span.
 		if hasPending {
-			if err := c.StoreOffset(pending.streamName, pending.consumerName, pending.offset); err != nil {
+			if err := c.storeOffsetLocked(queue, pending.offset); err != nil {
 				util.Logger.Warn(fmt.Sprintf("Failed to store deferred offset for %s : %v", pending.streamName, err))
 			}
 		}
+		c.offsetIOMu.Unlock()
 	}()
 }
 
 // deferOffsetStore remembers the newest ack offset refused for an abandoned
 // queue. The caller holds offsetIOMu, so only offsetMu is taken here.
-func (c *lavinStreamConnection) deferOffsetStore(queue string, streamName string, consumerName string, offset int64) {
+func (c *lavinStreamConnection) deferOffsetStore(queue string, streamName string, offset int64) {
 	c.offsetMu.Lock()
 	defer c.offsetMu.Unlock()
 	if c.offsetPending == nil {
@@ -873,7 +883,7 @@ func (c *lavinStreamConnection) deferOffsetStore(queue string, streamName string
 	if pending, ok := c.offsetPending[queue]; ok && pending.offset > offset {
 		return
 	}
-	c.offsetPending[queue] = lavinPendingOffset{streamName: streamName, consumerName: consumerName, offset: offset}
+	c.offsetPending[queue] = lavinPendingOffset{streamName: streamName, offset: offset}
 }
 
 func (c *lavinStreamConnection) offsetAbandonedQueue(queue string) bool {
