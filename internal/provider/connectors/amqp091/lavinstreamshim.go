@@ -687,17 +687,20 @@ func (c *lavinStreamConnection) StoreOffset(streamName string, consumerName stri
 
 // storeOffsetLocked publishes the offset record. The caller holds offsetIOMu.
 func (c *lavinStreamConnection) storeOffsetLocked(queue string, offset int64) error {
-	ch, err := c.offsetChannel()
-	if err != nil {
-		return err
-	}
 	// Acks are processed concurrently; a stale store must not overwrite a
-	// newer offset. RabbitMQ Streams records offsets in arrival order.
+	// newer offset. RabbitMQ Streams records offsets in arrival order. A
+	// pending deferred offset at or below maxSeen is already covered, so drop
+	// it: otherwise a later abandon could publish it over the newer record.
 	c.offsetMu.Lock()
 	maxSeen, seen := c.offsetMax[queue]
 	c.offsetMu.Unlock()
 	if seen && offset < maxSeen {
+		c.clearPendingOffset(queue)
 		return nil
+	}
+	ch, err := c.offsetChannel()
+	if err != nil {
+		return err
 	}
 	if err := c.declareOffsetQueue(ch, queue); err != nil {
 		return err
@@ -721,8 +724,15 @@ func (c *lavinStreamConnection) storeOffsetLocked(queue string, offset int64) er
 		c.offsetMax = make(map[string]int64)
 	}
 	c.offsetMax[queue] = offset
+	delete(c.offsetPending, queue)
 	c.offsetMu.Unlock()
 	return nil
+}
+
+func (c *lavinStreamConnection) clearPendingOffset(queue string) {
+	c.offsetMu.Lock()
+	delete(c.offsetPending, queue)
+	c.offsetMu.Unlock()
 }
 
 func (c *lavinStreamConnection) GetConsumerOffset(streamName string, consumerName string) (int64, error) {
@@ -882,14 +892,47 @@ func (c *lavinStreamConnection) settleAbandonedQueue(queue string, store func(qu
 		store = c.storeOffsetLocked
 	}
 	if err := store(queue, pending.offset); err != nil {
-		// Keep the pending entry: a later abandon of this queue retries it,
-		// and the ack guard stops an older value from regressing the record.
+		// Keep the pending entry and retry a bounded number of times: a
+		// transient failure must not leave the durable record behind for the
+		// rest of the connection's life. The ack guard stops an older value
+		// from regressing the record.
 		util.Logger.Warn(fmt.Sprintf("Failed to store deferred offset for %s : %v", pending.streamName, err))
+		go c.retryDeferredStore(queue, store)
 		return
 	}
-	c.offsetMu.Lock()
-	delete(c.offsetPending, queue)
-	c.offsetMu.Unlock()
+	c.clearPendingOffset(queue)
+}
+
+// Bounded retry of a failed deferred offset store; vars so tests run fast.
+var (
+	lavinDeferredRetryAttempts = 3
+	lavinDeferredRetryDelay    = 200 * time.Millisecond
+)
+
+// retryDeferredStore re-attempts a deferred offset store a bounded number of
+// times, so a transient failure does not lose the acked span on this
+// connection.
+func (c *lavinStreamConnection) retryDeferredStore(queue string, store func(queue string, offset int64) error) {
+	for range lavinDeferredRetryAttempts {
+		time.Sleep(lavinDeferredRetryDelay)
+		c.offsetIOMu.Lock()
+		c.offsetMu.Lock()
+		pending, ok := c.offsetPending[queue]
+		c.offsetMu.Unlock()
+		if !ok {
+			c.offsetIOMu.Unlock()
+			return
+		}
+		err := store(queue, pending.offset)
+		if err == nil {
+			c.clearPendingOffset(queue)
+		}
+		c.offsetIOMu.Unlock()
+		if err == nil {
+			return
+		}
+	}
+	util.Logger.Warn(fmt.Sprintf("Could not store the deferred offset for queue %s after %d attempts", queue, lavinDeferredRetryAttempts))
 }
 
 // deferOffsetStore remembers the newest ack offset refused for an abandoned

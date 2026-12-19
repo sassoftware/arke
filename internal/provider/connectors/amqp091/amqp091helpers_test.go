@@ -352,15 +352,20 @@ func TestLavinOffsetAbandonedQueueIsRefused(t *testing.T) {
 }
 
 // The abandoned flag clear and the deferred store must be one offsetIOMu
-// critical section, and a failed deferred store must keep the pending offset.
+// critical section, and a failed deferred store must be retried a bounded
+// number of times.
 func TestLavinSettleAbandonedQueueStoresUnderLock(t *testing.T) {
+	origDelay := lavinDeferredRetryDelay
+	lavinDeferredRetryDelay = time.Millisecond
+	t.Cleanup(func() { lavinDeferredRetryDelay = origDelay })
+
 	tests := []struct {
-		name        string
-		storeErr    error
-		wantPending bool
+		name      string
+		failFirst bool
+		wantCalls int
 	}{
-		{"deferred offset stored", nil, false},
-		{"deferred store failed", errors.New("broker down"), true},
+		{"deferred offset stored", false, 1},
+		{"deferred store retried after failure", true, 2},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -370,6 +375,14 @@ func TestLavinSettleAbandonedQueueStoresUnderLock(t *testing.T) {
 			require.Error(t, conn.StoreOffset("s", "c", 9), "a settling queue must refuse the store")
 			require.Contains(t, conn.offsetPending, queue)
 
+			var mu sync.Mutex
+			calls := 0
+			hasPending := func() bool {
+				conn.offsetMu.Lock()
+				defer conn.offsetMu.Unlock()
+				_, ok := conn.offsetPending[queue]
+				return ok
+			}
 			stored := make(chan struct{})
 			release := make(chan struct{})
 			var gotQueue string
@@ -378,14 +391,23 @@ func TestLavinSettleAbandonedQueueStoresUnderLock(t *testing.T) {
 			go func() {
 				defer close(settled)
 				conn.settleAbandonedQueue(queue, func(q string, off int64) error {
-					gotQueue, gotOffset = q, off
-					if conn.offsetIOMu.TryLock() {
-						conn.offsetIOMu.Unlock()
-						t.Error("deferred store ran without offsetIOMu held")
+					mu.Lock()
+					calls++
+					call := calls
+					mu.Unlock()
+					if call == 1 {
+						gotQueue, gotOffset = q, off
+						if conn.offsetIOMu.TryLock() {
+							conn.offsetIOMu.Unlock()
+							t.Error("deferred store ran without offsetIOMu held")
+						}
+						close(stored)
+						<-release
 					}
-					close(stored)
-					<-release
-					return tt.storeErr
+					if tt.failFirst && call == 1 {
+						return errors.New("broker down")
+					}
+					return nil
 				})
 			}()
 			select {
@@ -414,12 +436,24 @@ func TestLavinSettleAbandonedQueueStoresUnderLock(t *testing.T) {
 
 			assert.Equal(t, queue, gotQueue)
 			assert.Equal(t, int64(9), gotOffset)
-			if tt.wantPending {
-				assert.Contains(t, conn.offsetPending, queue)
-			} else {
-				assert.NotContains(t, conn.offsetPending, queue)
-			}
 			assert.False(t, conn.offsetAbandoned[queue])
+			require.Eventually(t, func() bool {
+				mu.Lock()
+				defer mu.Unlock()
+				return calls == tt.wantCalls && !hasPending()
+			}, 2*time.Second, 5*time.Millisecond, "the deferred store must be tried %d time(s)", tt.wantCalls)
 		})
 	}
+}
+
+// A later store covered by the ack guard clears a stale pending offset, so a
+// re-abandon cannot publish the older value over the newer record.
+func TestLavinStalePendingOffsetClearedByLaterStore(t *testing.T) {
+	queue := lavinOffsetQueueName("s", "c")
+	conn := &lavinStreamConnection{
+		offsetMax:     map[string]int64{queue: 20},
+		offsetPending: map[string]lavinPendingOffset{queue: {streamName: "s", offset: 9}},
+	}
+	require.NoError(t, conn.StoreOffset("s", "c", 5))
+	assert.NotContains(t, conn.offsetPending, queue)
 }
