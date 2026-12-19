@@ -694,3 +694,33 @@ func TestCurrentOffsetStatReportsErrors(t *testing.T) {
 		})
 	}
 }
+
+// A pooled publisher must come back on GetPublisher, and PutPublisher must
+// drain a leftover confirm status so the next publish into the 1-slot channel
+// does not block.
+func TestLavinPublisherPoolReuseAndStatusDrain(t *testing.T) {
+	conn := &lavinStreamConnection{publishers: map[string][]*lavinStreamPublisher{}}
+	key := genPublisherKey("s", "p", true)
+	pub := &lavinStreamPublisher{
+		streamName:    "s",
+		publisherName: "p",
+		pcChan:        make(chan streamMessageResponseShim, 1),
+	}
+
+	// A failed publish leaves a status queued.
+	pub.pcChan <- lavinStreamStatus{confirmed: true, publishingID: 1}
+	conn.PutPublisher(true, pub)
+	require.Empty(t, pub.pcChan, "PutPublisher must drain a leftover status before pooling")
+	require.Len(t, conn.publishers[key], 1)
+
+	got := conn.GetPublisher("s", "p", true)
+	assert.Same(t, pub, got, "GetPublisher must hand back the pooled publisher")
+	assert.Empty(t, conn.publishers[key], "a taken publisher must leave the pool")
+
+	// The freed 1-slot channel accepts the next publish status.
+	select {
+	case pub.pcChan <- lavinStreamStatus{confirmed: true, publishingID: 2}:
+	case <-time.After(time.Second):
+		t.Fatal("the pooled publisher's pcChan is still full")
+	}
+}
