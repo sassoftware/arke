@@ -5,6 +5,7 @@ package amqp091
 
 import (
 	"crypto/tls"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -350,41 +351,75 @@ func TestLavinOffsetAbandonedQueueIsRefused(t *testing.T) {
 	assert.Equal(t, int64(5), conn.offsetPending[queue].offset)
 }
 
-// The abandoned flag and the deferred store must be one offsetIOMu critical
-// section. Released separately, a read can restore the stale record before the
-// newer offset lands, and the ack guard then drops lower acks.
-func TestLavinSettleAbandonedQueueIsAtomic(t *testing.T) {
-	queue := lavinOffsetQueueName("s", "c")
-	conn := &lavinStreamConnection{
-		offsetAbandoned: map[string]bool{queue: true},
-		offsetPending:   map[string]lavinPendingOffset{queue: {streamName: "s", offset: 9}},
+// The abandoned flag clear and the deferred store must be one offsetIOMu
+// critical section, and a failed deferred store must keep the pending offset.
+func TestLavinSettleAbandonedQueueStoresUnderLock(t *testing.T) {
+	tests := []struct {
+		name        string
+		storeErr    error
+		wantPending bool
+	}{
+		{"deferred offset stored", nil, false},
+		{"deferred store failed", errors.New("broker down"), true},
 	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			queue := lavinOffsetQueueName("s", "c")
+			conn := &lavinStreamConnection{}
+			conn.armAbandonedQueue(nil, queue)
+			require.Error(t, conn.StoreOffset("s", "c", 9), "a settling queue must refuse the store")
+			require.Contains(t, conn.offsetPending, queue)
 
-	hooked, release := make(chan struct{}), make(chan struct{})
-	settled := make(chan struct{})
-	go func() {
-		defer close(settled)
-		conn.settleAbandonedQueue(queue, func() {
-			close(hooked)
-			<-release
+			stored := make(chan struct{})
+			release := make(chan struct{})
+			var gotQueue string
+			var gotOffset int64
+			settled := make(chan struct{})
+			go func() {
+				defer close(settled)
+				conn.settleAbandonedQueue(queue, func(q string, off int64) error {
+					gotQueue, gotOffset = q, off
+					if conn.offsetIOMu.TryLock() {
+						conn.offsetIOMu.Unlock()
+						t.Error("deferred store ran without offsetIOMu held")
+					}
+					close(stored)
+					<-release
+					return tt.storeErr
+				})
+			}()
+			select {
+			case <-stored:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the deferred store was never attempted")
+			}
+
+			// No offset read or store may slip in before the deferred store ends.
+			getDone := make(chan struct{})
+			go func() { defer close(getDone); _, _ = conn.GetConsumerOffset("s", "c") }()
+			storeDone := make(chan struct{})
+			go func() { defer close(storeDone); _ = conn.StoreOffset("s", "c", 10) }()
+			select {
+			case <-getDone:
+				t.Fatal("an offset read slipped in before the deferred store finished")
+			case <-storeDone:
+				t.Fatal("an offset store slipped in before the deferred store finished")
+			case <-time.After(50 * time.Millisecond):
+			}
+
+			close(release)
+			<-settled
+			<-getDone
+			<-storeDone
+
+			assert.Equal(t, queue, gotQueue)
+			assert.Equal(t, int64(9), gotOffset)
+			if tt.wantPending {
+				assert.Contains(t, conn.offsetPending, queue)
+			} else {
+				assert.NotContains(t, conn.offsetPending, queue)
+			}
+			assert.False(t, conn.offsetAbandoned[queue])
 		})
-	}()
-	<-hooked
-
-	getDone := make(chan struct{})
-	go func() {
-		defer close(getDone)
-		_, _ = conn.GetConsumerOffset("s", "c")
-	}()
-	select {
-	case <-getDone:
-		t.Fatal("an offset read ran while the abandoned flag was cleared but the deferred offset was not stored")
-	case <-time.After(50 * time.Millisecond):
 	}
-
-	close(release)
-	<-settled
-	<-getDone
-	assert.False(t, conn.offsetAbandoned[queue])
-	assert.NotContains(t, conn.offsetPending, queue)
 }

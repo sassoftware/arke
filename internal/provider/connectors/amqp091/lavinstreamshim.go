@@ -839,6 +839,16 @@ func (c *lavinStreamConnection) resetAckGuard(streamName string, consumerName st
 // connection goes away; GetConsumerOffset refuses those queues until the
 // close finishes. Upgrade if this needs a hard bound.
 func (c *lavinStreamConnection) abandonOffsetChannel(ch *amqp.Channel, queue string) {
+	c.armAbandonedQueue(ch, queue)
+	go func() {
+		_ = ch.Close()
+		c.settleAbandonedQueue(queue, nil)
+	}()
+}
+
+// armAbandonedQueue marks the queue as settling and forgets the offset channel.
+// The caller holds offsetIOMu, so only offsetMu is taken here.
+func (c *lavinStreamConnection) armAbandonedQueue(ch *amqp.Channel, queue string) {
 	c.offsetMu.Lock()
 	if c.offsetCh == ch {
 		c.offsetCh = nil
@@ -848,37 +858,38 @@ func (c *lavinStreamConnection) abandonOffsetChannel(ch *amqp.Channel, queue str
 	}
 	c.offsetAbandoned[queue] = true
 	c.offsetMu.Unlock()
-	go func() {
-		_ = ch.Close()
-		c.settleAbandonedQueue(queue, nil)
-	}()
 }
 
 // settleAbandonedQueue clears the abandoned flag and stores the deferred offset
 // in one offsetIOMu critical section: released separately, a fresh reader could
 // restore the stale record before the newer offset lands, and the ack guard
-// would then drop that consumer's lower acks. afterClear runs inside that
-// section; tests use it to check no offset caller can slip in.
-func (c *lavinStreamConnection) settleAbandonedQueue(queue string, afterClear func()) {
+// would then drop that consumer's lower acks. store defaults to
+// storeOffsetLocked; tests swap it to observe the attempt under the same lock.
+func (c *lavinStreamConnection) settleAbandonedQueue(queue string, store func(queue string, offset int64) error) {
 	c.offsetIOMu.Lock()
 	defer c.offsetIOMu.Unlock()
 	c.offsetMu.Lock()
 	delete(c.offsetAbandoned, queue)
 	pending, hasPending := c.offsetPending[queue]
-	delete(c.offsetPending, queue)
 	c.offsetMu.Unlock()
-	if afterClear != nil {
-		afterClear()
-	}
 	// Store the newest ack offset that was refused while the queue was
 	// settling; otherwise the durable offset stays behind and every reconnect
 	// replays that span.
 	if !hasPending {
 		return
 	}
-	if err := c.storeOffsetLocked(queue, pending.offset); err != nil {
-		util.Logger.Warn(fmt.Sprintf("Failed to store deferred offset for %s : %v", pending.streamName, err))
+	if store == nil {
+		store = c.storeOffsetLocked
 	}
+	if err := store(queue, pending.offset); err != nil {
+		// Keep the pending entry: a later abandon of this queue retries it,
+		// and the ack guard stops an older value from regressing the record.
+		util.Logger.Warn(fmt.Sprintf("Failed to store deferred offset for %s : %v", pending.streamName, err))
+		return
+	}
+	c.offsetMu.Lock()
+	delete(c.offsetPending, queue)
+	c.offsetMu.Unlock()
 }
 
 // deferOffsetStore remembers the newest ack offset refused for an abandoned
