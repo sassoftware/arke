@@ -326,13 +326,20 @@ func TestGetBounded(t *testing.T) {
 // A store must be refused too: the unacked record could survive drop-head and
 // win over the newer one.
 func TestLavinOffsetAbandonedQueueIsRefused(t *testing.T) {
-	conn := &lavinStreamConnection{offsetAbandoned: map[string]bool{lavinOffsetQueueName("s", "c"): true}}
-	_, err := conn.GetConsumerOffset("s", "c")
-	require.Error(t, err)
-	assert.NotErrorIs(t, err, errOffsetNotFound)
-	assert.Contains(t, err.Error(), "still settling")
+	queue := lavinOffsetQueueName("s", "c")
+	conn := &lavinStreamConnection{offsetAbandoned: map[string]bool{queue: true}}
+	_, getErr := conn.GetConsumerOffset("s", "c")
+	storeErr := conn.StoreOffset("s", "c", 1)
+	for _, refused := range []error{getErr, storeErr} {
+		require.Error(t, refused)
+		assert.Contains(t, refused.Error(), "still settling")
+		// Client-facing: no internal queue name.
+		assert.NotContains(t, refused.Error(), queue)
+		assert.NotContains(t, refused.Error(), lavinOffsetQueuePrefix)
+	}
+	assert.NotErrorIs(t, getErr, errOffsetNotFound)
 
-	err = conn.StoreOffset("s", "c", 1)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "still settling")
+	pending, ok := conn.offsetPending[queue]
+	require.True(t, ok, "the refused offset must be kept for the close goroutine")
+	assert.Equal(t, int64(1), pending.offset)
 }

@@ -1390,7 +1390,9 @@ func (prov *amqp091provider) streamSubscribe(ctx context.Context, bd *BrokerDeta
 
 				offsetErr := conn.StoreOffset(source.GetName(), consumerName, offsetAtDelivery)
 				if offsetErr != nil {
-					util.Logger.Debugf("Ack of message(%s) on stream %s%s failed : %s", messageUUID, ctx.Consumer.GetStreamName(), consumerGroup, offsetErr.Error())
+					// Warn, not Debug: an offset that is not stored means a replay
+					// after reconnect, so an operator must see it.
+					util.Logger.Warn(fmt.Sprintf("Ack of message(%s) on stream %s%s failed : %s", messageUUID, ctx.Consumer.GetStreamName(), consumerGroup, offsetErr.Error()))
 				}
 			}
 		}
