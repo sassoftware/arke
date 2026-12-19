@@ -850,26 +850,35 @@ func (c *lavinStreamConnection) abandonOffsetChannel(ch *amqp.Channel, queue str
 	c.offsetMu.Unlock()
 	go func() {
 		_ = ch.Close()
-		// Clear the flag and store the deferred offset in one offsetIOMu
-		// critical section: released separately, a fresh reader could restore
-		// the stale record before the newer offset lands, and the ack guard
-		// would then drop that consumer's lower acks.
-		c.offsetIOMu.Lock()
-		c.offsetMu.Lock()
-		delete(c.offsetAbandoned, queue)
-		pending, hasPending := c.offsetPending[queue]
-		delete(c.offsetPending, queue)
-		c.offsetMu.Unlock()
-		// Store the newest ack offset that was refused while the queue was
-		// settling; otherwise the durable offset stays behind and every
-		// reconnect replays that span.
-		if hasPending {
-			if err := c.storeOffsetLocked(queue, pending.offset); err != nil {
-				util.Logger.Warn(fmt.Sprintf("Failed to store deferred offset for %s : %v", pending.streamName, err))
-			}
-		}
-		c.offsetIOMu.Unlock()
+		c.settleAbandonedQueue(queue, nil)
 	}()
+}
+
+// settleAbandonedQueue clears the abandoned flag and stores the deferred offset
+// in one offsetIOMu critical section: released separately, a fresh reader could
+// restore the stale record before the newer offset lands, and the ack guard
+// would then drop that consumer's lower acks. afterClear runs inside that
+// section; tests use it to check no offset caller can slip in.
+func (c *lavinStreamConnection) settleAbandonedQueue(queue string, afterClear func()) {
+	c.offsetIOMu.Lock()
+	defer c.offsetIOMu.Unlock()
+	c.offsetMu.Lock()
+	delete(c.offsetAbandoned, queue)
+	pending, hasPending := c.offsetPending[queue]
+	delete(c.offsetPending, queue)
+	c.offsetMu.Unlock()
+	if afterClear != nil {
+		afterClear()
+	}
+	// Store the newest ack offset that was refused while the queue was
+	// settling; otherwise the durable offset stays behind and every reconnect
+	// replays that span.
+	if !hasPending {
+		return
+	}
+	if err := c.storeOffsetLocked(queue, pending.offset); err != nil {
+		util.Logger.Warn(fmt.Sprintf("Failed to store deferred offset for %s : %v", pending.streamName, err))
+	}
 }
 
 // deferOffsetStore remembers the newest ack offset refused for an abandoned

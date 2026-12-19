@@ -349,3 +349,42 @@ func TestLavinOffsetAbandonedQueueIsRefused(t *testing.T) {
 	require.Error(t, conn.StoreOffset("s", "c", 3))
 	assert.Equal(t, int64(5), conn.offsetPending[queue].offset)
 }
+
+// The abandoned flag and the deferred store must be one offsetIOMu critical
+// section. Released separately, a read can restore the stale record before the
+// newer offset lands, and the ack guard then drops lower acks.
+func TestLavinSettleAbandonedQueueIsAtomic(t *testing.T) {
+	queue := lavinOffsetQueueName("s", "c")
+	conn := &lavinStreamConnection{
+		offsetAbandoned: map[string]bool{queue: true},
+		offsetPending:   map[string]lavinPendingOffset{queue: {streamName: "s", offset: 9}},
+	}
+
+	hooked, release := make(chan struct{}), make(chan struct{})
+	settled := make(chan struct{})
+	go func() {
+		defer close(settled)
+		conn.settleAbandonedQueue(queue, func() {
+			close(hooked)
+			<-release
+		})
+	}()
+	<-hooked
+
+	getDone := make(chan struct{})
+	go func() {
+		defer close(getDone)
+		_, _ = conn.GetConsumerOffset("s", "c")
+	}()
+	select {
+	case <-getDone:
+		t.Fatal("an offset read ran while the abandoned flag was cleared but the deferred offset was not stored")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(release)
+	<-settled
+	<-getDone
+	assert.False(t, conn.offsetAbandoned[queue])
+	assert.NotContains(t, conn.offsetPending, queue)
+}
