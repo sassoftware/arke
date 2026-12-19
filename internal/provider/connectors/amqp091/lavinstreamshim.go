@@ -730,15 +730,18 @@ func (c *lavinStreamConnection) storeOffsetLocked(queue string, offset int64) er
 
 // recordStoredOffset records a confirmed store in the ack guard. A pending
 // deferred offset above the stored one is kept: the higher ack has not reached
-// the broker yet, and dropping it would replay that span on reconnect.
+// the broker yet, and dropping it would replay that span on reconnect. The
+// guard only ever rises, so a stale deferred store cannot lower it.
 func (c *lavinStreamConnection) recordStoredOffset(queue string, offset int64) {
 	c.offsetMu.Lock()
 	defer c.offsetMu.Unlock()
 	if c.offsetMax == nil {
 		c.offsetMax = make(map[string]int64)
 	}
-	c.offsetMax[queue] = offset
-	if pending, ok := c.offsetPending[queue]; !ok || offset >= pending.offset {
+	if maxSeen, seen := c.offsetMax[queue]; !seen || offset > maxSeen {
+		c.offsetMax[queue] = offset
+	}
+	if pending, ok := c.offsetPending[queue]; !ok || c.offsetMax[queue] >= pending.offset {
 		delete(c.offsetPending, queue)
 	}
 }
