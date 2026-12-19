@@ -323,10 +323,16 @@ func TestGetBounded(t *testing.T) {
 
 // An abandoned offset read must fail loudly: errOffsetNotFound would make
 // NewConsumer treat the record as "never consumed" and replay the whole stream.
-func TestLavinGetConsumerOffsetRefusesAbandonedQueue(t *testing.T) {
+// A store must be refused too: the unacked record could survive drop-head and
+// win over the newer one.
+func TestLavinOffsetAbandonedQueueIsRefused(t *testing.T) {
 	conn := &lavinStreamConnection{offsetAbandoned: map[string]bool{lavinOffsetQueueName("s", "c"): true}}
 	_, err := conn.GetConsumerOffset("s", "c")
 	require.Error(t, err)
 	assert.NotErrorIs(t, err, errOffsetNotFound)
+	assert.Contains(t, err.Error(), "still settling")
+
+	err = conn.StoreOffset("s", "c", 1)
+	require.Error(t, err)
 	assert.Contains(t, err.Error(), "still settling")
 }

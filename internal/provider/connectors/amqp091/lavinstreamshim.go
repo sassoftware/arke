@@ -665,12 +665,18 @@ func (c *lavinStreamConnection) StoreOffset(streamName string, consumerName stri
 	util.Logger.Tracef("StoreOffset (%s)(%s)(%d)", consumerName, streamName, offset)
 	c.offsetIOMu.Lock()
 	defer c.offsetIOMu.Unlock()
+	queue := lavinOffsetQueueName(streamName, consumerName)
+	// Publishing into this one-message queue while an abandoned get still holds
+	// its record unacked lets drop-head keep the stale record. Refuse until
+	// the abandoned channel closes; dropping an ack offset only replays
+	// messages, it never loses them.
+	if c.offsetAbandonedQueue(queue) {
+		return offsetSettlingError(streamName, consumerName)
+	}
 	ch, err := c.offsetChannel()
 	if err != nil {
 		return err
 	}
-
-	queue := lavinOffsetQueueName(streamName, consumerName)
 	// Acks are processed concurrently; a stale store must not overwrite a
 	// newer offset. RabbitMQ Streams records offsets in arrival order.
 	c.offsetMu.Lock()
@@ -711,10 +717,11 @@ func (c *lavinStreamConnection) GetConsumerOffset(streamName string, consumerNam
 	queue := lavinOffsetQueueName(streamName, consumerName)
 	// A timed-out get leaves this queue's record unacked until the abandoned
 	// channel closes. Reading it now would report errOffsetNotFound, which
-	// NewConsumer reads as "never consumed" and replays the whole stream;
-	// fail loudly instead.
+	// NewConsumer reads as "never consumed" and replays the whole stream
+	// (on this connection; another instance sharing the group can still see
+	// the unacked record as missing). Fail loudly instead.
 	if c.offsetAbandonedQueue(queue) {
-		return 0, fmt.Errorf("offset record for %s is still settling after a read timeout", queue)
+		return 0, offsetSettlingError(streamName, consumerName)
 	}
 	ch, err := c.offsetChannel()
 	if err != nil {
@@ -839,6 +846,12 @@ func (c *lavinStreamConnection) offsetAbandonedQueue(queue string) bool {
 	c.offsetMu.Lock()
 	defer c.offsetMu.Unlock()
 	return c.offsetAbandoned[queue]
+}
+
+// offsetSettlingError is client-facing: it names the stream and consumer group
+// and says a retry is enough, instead of leaking the internal queue name.
+func offsetSettlingError(streamName string, consumerName string) error {
+	return fmt.Errorf("offset for stream %s consumer group %s is still settling after a timed-out read, please retry", streamName, consumerName)
 }
 
 func (c *lavinStreamConnection) GetStreamOffset(streamName string) (int64, error) {
