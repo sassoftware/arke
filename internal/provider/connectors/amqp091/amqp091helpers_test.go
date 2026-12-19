@@ -527,3 +527,34 @@ func TestLavinRetrySkipsReAbandonedQueue(t *testing.T) {
 	assert.NotContains(t, conn.offsetPending, queue)
 	assert.False(t, conn.offsetAbandoned[queue])
 }
+
+// A confirmed store below a pending deferred offset must keep the pending one:
+// the higher ack has not reached the broker yet.
+func TestLavinStoredOffsetKeepsNewerPendingOffset(t *testing.T) {
+	tests := []struct {
+		name        string
+		stored      int64
+		pending     int64
+		wantPending bool
+	}{
+		{"pending above stored kept", 120, 150, true},
+		{"pending equal to stored cleared", 120, 120, false},
+		{"pending below stored cleared", 150, 120, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			queue := lavinOffsetQueueName("s", "c")
+			conn := &lavinStreamConnection{
+				offsetMax:     map[string]int64{queue: 100},
+				offsetPending: map[string]lavinPendingOffset{queue: {streamName: "s", offset: tt.pending}},
+			}
+			conn.recordStoredOffset(queue, tt.stored)
+			assert.Equal(t, tt.stored, conn.offsetMax[queue])
+			if tt.wantPending {
+				assert.Contains(t, conn.offsetPending, queue)
+			} else {
+				assert.NotContains(t, conn.offsetPending, queue)
+			}
+		})
+	}
+}
