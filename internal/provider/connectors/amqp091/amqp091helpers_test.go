@@ -353,19 +353,22 @@ func TestLavinOffsetAbandonedQueueIsRefused(t *testing.T) {
 
 // The abandoned flag clear and the deferred store must be one offsetIOMu
 // critical section, and a failed deferred store must be retried a bounded
-// number of times.
+// number of times with the same offset.
 func TestLavinSettleAbandonedQueueStoresUnderLock(t *testing.T) {
 	origDelay := lavinDeferredRetryDelay
 	lavinDeferredRetryDelay = time.Millisecond
 	t.Cleanup(func() { lavinDeferredRetryDelay = origDelay })
 
 	tests := []struct {
-		name      string
-		failFirst bool
-		wantCalls int
+		name        string
+		failFirst   bool
+		failAlways  bool
+		wantCalls   int
+		wantPending bool
 	}{
-		{"deferred offset stored", false, 1},
-		{"deferred store retried after failure", true, 2},
+		{"deferred offset stored", false, false, 1, false},
+		{"deferred store retried after failure", true, false, 2, false},
+		{"deferred store gives up after bounded retries", false, true, 1 + lavinDeferredRetryAttempts, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -376,7 +379,11 @@ func TestLavinSettleAbandonedQueueStoresUnderLock(t *testing.T) {
 			require.Contains(t, conn.offsetPending, queue)
 
 			var mu sync.Mutex
-			calls := 0
+			type call struct {
+				queue  string
+				offset int64
+			}
+			var calls []call
 			hasPending := func() bool {
 				conn.offsetMu.Lock()
 				defer conn.offsetMu.Unlock()
@@ -385,26 +392,23 @@ func TestLavinSettleAbandonedQueueStoresUnderLock(t *testing.T) {
 			}
 			stored := make(chan struct{})
 			release := make(chan struct{})
-			var gotQueue string
-			var gotOffset int64
 			settled := make(chan struct{})
 			go func() {
 				defer close(settled)
 				conn.settleAbandonedQueue(queue, func(q string, off int64) error {
 					mu.Lock()
-					calls++
-					call := calls
+					calls = append(calls, call{queue: q, offset: off})
+					n := len(calls)
 					mu.Unlock()
-					if call == 1 {
-						gotQueue, gotOffset = q, off
-						if conn.offsetIOMu.TryLock() {
-							conn.offsetIOMu.Unlock()
-							t.Error("deferred store ran without offsetIOMu held")
-						}
+					if conn.offsetIOMu.TryLock() {
+						conn.offsetIOMu.Unlock()
+						t.Error("deferred store ran without offsetIOMu held")
+					}
+					if n == 1 {
 						close(stored)
 						<-release
 					}
-					if tt.failFirst && call == 1 {
+					if tt.failAlways || (tt.failFirst && n == 1) {
 						return errors.New("broker down")
 					}
 					return nil
@@ -434,26 +438,92 @@ func TestLavinSettleAbandonedQueueStoresUnderLock(t *testing.T) {
 			<-getDone
 			<-storeDone
 
-			assert.Equal(t, queue, gotQueue)
-			assert.Equal(t, int64(9), gotOffset)
 			assert.False(t, conn.offsetAbandoned[queue])
 			require.Eventually(t, func() bool {
 				mu.Lock()
 				defer mu.Unlock()
-				return calls == tt.wantCalls && !hasPending()
-			}, 2*time.Second, 5*time.Millisecond, "the deferred store must be tried %d time(s)", tt.wantCalls)
+				return len(calls) == tt.wantCalls && hasPending() == tt.wantPending
+			}, 2*time.Second, 5*time.Millisecond, "want %d store call(s), pending %v", tt.wantCalls, tt.wantPending)
+
+			mu.Lock()
+			defer mu.Unlock()
+			for _, c := range calls {
+				assert.Equal(t, queue, c.queue)
+				assert.Equal(t, int64(9), c.offset, "every attempt must carry the deferred offset")
+			}
 		})
 	}
 }
 
-// A later store covered by the ack guard clears a stale pending offset, so a
-// re-abandon cannot publish the older value over the newer record.
+// A later store covered by the ack guard clears a stale pending offset only
+// when the pending offset is already covered by the guard.
 func TestLavinStalePendingOffsetClearedByLaterStore(t *testing.T) {
-	queue := lavinOffsetQueueName("s", "c")
-	conn := &lavinStreamConnection{
-		offsetMax:     map[string]int64{queue: 20},
-		offsetPending: map[string]lavinPendingOffset{queue: {streamName: "s", offset: 9}},
+	tests := []struct {
+		name          string
+		pendingOffset int64
+		wantPending   bool
+	}{
+		{"covered pending offset cleared", 9, false},
+		{"pending offset above maxSeen kept", 25, true},
 	}
-	require.NoError(t, conn.StoreOffset("s", "c", 5))
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			queue := lavinOffsetQueueName("s", "c")
+			conn := &lavinStreamConnection{
+				offsetMax:     map[string]int64{queue: 20},
+				offsetPending: map[string]lavinPendingOffset{queue: {streamName: "s", offset: tt.pendingOffset}},
+			}
+			require.NoError(t, conn.StoreOffset("s", "c", 5))
+			if tt.wantPending {
+				assert.Contains(t, conn.offsetPending, queue)
+			} else {
+				assert.NotContains(t, conn.offsetPending, queue)
+			}
+		})
+	}
+}
+
+// A retry that fires while the queue is abandoned again must leave the pending
+// offset for the new settle instead of publishing into the unacked queue.
+func TestLavinRetrySkipsReAbandonedQueue(t *testing.T) {
+	origDelay := lavinDeferredRetryDelay
+	lavinDeferredRetryDelay = 20 * time.Millisecond
+	t.Cleanup(func() { lavinDeferredRetryDelay = origDelay })
+
+	queue := lavinOffsetQueueName("s", "c")
+	conn := &lavinStreamConnection{}
+	conn.armAbandonedQueue(nil, queue)
+	require.Error(t, conn.StoreOffset("s", "c", 9))
+
+	var mu sync.Mutex
+	calls := 0
+	settled := make(chan struct{})
+	go func() {
+		defer close(settled)
+		conn.settleAbandonedQueue(queue, func(string, int64) error {
+			mu.Lock()
+			calls++
+			mu.Unlock()
+			return errors.New("broker down")
+		})
+	}()
+	<-settled
+	// Re-arm before the retry wakes; the retry must not publish.
+	conn.armAbandonedQueue(nil, queue)
+
+	assert.Never(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return calls > 1
+	}, 100*time.Millisecond, 5*time.Millisecond, "the retry must not store while the queue is abandoned")
+	assert.Contains(t, conn.offsetPending, queue)
+
+	// The next settle stores the pending offset.
+	conn.settleAbandonedQueue(queue, func(q string, off int64) error {
+		assert.Equal(t, queue, q)
+		assert.Equal(t, int64(9), off)
+		return nil
+	})
 	assert.NotContains(t, conn.offsetPending, queue)
+	assert.False(t, conn.offsetAbandoned[queue])
 }

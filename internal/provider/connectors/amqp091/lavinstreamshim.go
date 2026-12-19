@@ -690,14 +690,19 @@ func (c *lavinStreamConnection) storeOffsetLocked(queue string, offset int64) er
 	// Acks are processed concurrently; a stale store must not overwrite a
 	// newer offset. RabbitMQ Streams records offsets in arrival order. A
 	// pending deferred offset at or below maxSeen is already covered, so drop
-	// it: otherwise a later abandon could publish it over the newer record.
+	// it: otherwise a later abandon could publish it over the newer record. A
+	// pending offset above maxSeen has not been stored yet and must survive.
 	c.offsetMu.Lock()
 	maxSeen, seen := c.offsetMax[queue]
-	c.offsetMu.Unlock()
+	pending, hasPending := c.offsetPending[queue]
 	if seen && offset < maxSeen {
-		c.clearPendingOffset(queue)
+		if hasPending && pending.offset <= maxSeen {
+			delete(c.offsetPending, queue)
+		}
+		c.offsetMu.Unlock()
 		return nil
 	}
+	c.offsetMu.Unlock()
 	ch, err := c.offsetChannel()
 	if err != nil {
 		return err
@@ -913,16 +918,20 @@ var (
 // times, so a transient failure does not lose the acked span on this
 // connection.
 func (c *lavinStreamConnection) retryDeferredStore(queue string, store func(queue string, offset int64) error) {
+	var streamName string
 	for range lavinDeferredRetryAttempts {
 		time.Sleep(lavinDeferredRetryDelay)
 		c.offsetIOMu.Lock()
 		c.offsetMu.Lock()
 		pending, ok := c.offsetPending[queue]
 		c.offsetMu.Unlock()
-		if !ok {
+		// A re-armed queue has an unacked record again, so publishing now
+		// could lose to drop-head. Leave the pending entry for its settle.
+		if !ok || c.offsetAbandonedQueue(queue) {
 			c.offsetIOMu.Unlock()
 			return
 		}
+		streamName = pending.streamName
 		err := store(queue, pending.offset)
 		if err == nil {
 			c.clearPendingOffset(queue)
@@ -932,7 +941,7 @@ func (c *lavinStreamConnection) retryDeferredStore(queue string, store func(queu
 			return
 		}
 	}
-	util.Logger.Warn(fmt.Sprintf("Could not store the deferred offset for queue %s after %d attempts", queue, lavinDeferredRetryAttempts))
+	util.Logger.Warn(fmt.Sprintf("Could not store the deferred offset for stream %s after %d attempts", streamName, lavinDeferredRetryAttempts))
 }
 
 // deferOffsetStore remembers the newest ack offset refused for an abandoned
