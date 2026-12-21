@@ -480,17 +480,6 @@ func Test_AMQP10StreamSubscribePassesConsumerSettingsAndDeliversMessages(t *test
 	assert.True(t, otherSubscriptionMessageActive, "subscription teardown should preserve another subscription's delivery")
 }
 
-func Test_AMQP10StreamRetryRemainsUnsupported(t *testing.T) {
-	streamConn := newSubscribeStreamConnectionStub()
-	prov, bd, ctx := newStreamSubscribeFixture(t, streamConn)
-	bd.ActiveMessages.Add("stream-message", stream.ActiveMessage{})
-
-	retryErr := prov.Retry(ctx, newStreamSubscribeSource(), "stream-message", 1)
-
-	require.NotNil(t, retryErr)
-	assert.Contains(t, retryErr.GetMessage(), "Delayed retry is not supported for stream")
-}
-
 func Test_AMQP10StreamLaterAckCannotAdvancePastNackedOffset(t *testing.T) {
 	ctx := context.Background()
 	source := newStreamSubscribeSource()

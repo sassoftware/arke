@@ -303,7 +303,7 @@ func Test_SubscriptionLateDeliveryReleaseDoesNotSettleAfterNack(t *testing.T) {
 
 	tag := []byte("shared-timeout-tag")
 	activeContext := &nackDeliveryContextStub{message: &amqp.Message{DeliveryTag: tag}}
-	require.True(t, subscription.addActiveDelivery("message-id", newActiveDelivery(subscription, activeContext, false)))
+	require.True(t, subscription.addActiveDelivery("message-id", newActiveDelivery(subscription, activeContext)))
 	prov := newTestRabbitMQAMQP10Provider()
 	prov.connections.Add(clientIdentifier, bd)
 	require.Nil(t, prov.Nack(ctx, "message-id"), "application Nack completes before the asynchronous timeout callback")
@@ -345,8 +345,8 @@ func Test_SubscriptionDeliveryReleaseRecoversConsumer(t *testing.T) {
 		SessionManager: SessionManager{ctx: ctx, bd: bd},
 		source:         newTestQueueSource(),
 	}
-	subscription.addActiveDelivery("timed-out-message", newActiveDelivery(subscription, &subscriptionDeliveryStub{message: &amqp.Message{DeliveryTag: []byte("timed-out-tag")}}, false))
-	subscription.addActiveDelivery("other-message", newActiveDelivery(subscription, &subscriptionDeliveryStub{message: &amqp.Message{DeliveryTag: []byte("other-tag")}}, false))
+	subscription.addActiveDelivery("timed-out-message", newActiveDelivery(subscription, &subscriptionDeliveryStub{message: &amqp.Message{DeliveryTag: []byte("timed-out-tag")}}))
+	subscription.addActiveDelivery("other-message", newActiveDelivery(subscription, &subscriptionDeliveryStub{message: &amqp.Message{DeliveryTag: []byte("other-tag")}}))
 	deliveryTimeout := make(chan struct{}, 1)
 	_, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -388,7 +388,7 @@ func Test_SubscriptionDeliveryReleasedBeforeRegistrationIsNotForwarded(t *testin
 	// The callback may run before Receive registers its buffered copy. Its tag
 	// marker suppresses forwarding while the consumer recovery event is handled.
 	subscription.markUnregisteredRelease("released-tag", true)
-	releasedDelivery := newActiveDelivery(subscription, &subscriptionDeliveryStub{message: &amqp.Message{DeliveryTag: []byte("released-tag")}}, false)
+	releasedDelivery := newActiveDelivery(subscription, &subscriptionDeliveryStub{message: &amqp.Message{DeliveryTag: []byte("released-tag")}})
 	assert.False(t, subscription.addActiveDelivery("released-message", releasedDelivery))
 	assert.Zero(t, bd.ActiveMessages.Length())
 	assert.Empty(t, subscription.releasedDeliveryTags, "the marker is consumed when Receive observes the released delivery")
@@ -403,7 +403,7 @@ func Test_SubscriptionDeliveryReleaseMatchesCopiedMessageByTag(t *testing.T) {
 	tag := []byte{0, 1, 2, 255}
 	deliveryMessage := &amqp.Message{DeliveryTag: tag}
 	callbackMessage := &amqp.Message{DeliveryTag: append([]byte(nil), tag...)}
-	delivery := newActiveDelivery(subscription, &subscriptionDeliveryStub{message: deliveryMessage}, false)
+	delivery := newActiveDelivery(subscription, &subscriptionDeliveryStub{message: deliveryMessage})
 	require.True(t, subscription.addActiveDelivery("delivery-id", delivery))
 	assert.NotSame(t, deliveryMessage, callbackMessage)
 	subscription.markUnregisteredRelease(string(callbackMessage.DeliveryTag), true)

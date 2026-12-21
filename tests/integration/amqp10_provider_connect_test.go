@@ -264,52 +264,6 @@ func Test_AMQP10ProviderSubscribeRecoversFromBrokerClose(t *testing.T) {
 		5*time.Second, 200*time.Millisecond, "Disconnect left a broker connection open")
 }
 
-func Test_AMQP10DelayedRetryUsesConfiguredQuorumQueue(t *testing.T) {
-	f := newAMQP10SubscribeFixture(t, 30*time.Second, false)
-	data, status, err := f.managementRequest(http.MethodGet, "/api/overview", nil)
-	require.NoError(t, err)
-	require.Equal(t, http.StatusOK, status)
-	var overview struct {
-		Version string `json:"rabbitmq_version"`
-	}
-	require.NoError(t, json.Unmarshal(data, &overview))
-	var major, minor int
-	if _, err := fmt.Sscanf(overview.Version, "%d.%d", &major, &minor); err != nil || major < 4 || (major == 4 && minor < 3) {
-		t.Skipf("quorum delayed retry requires RabbitMQ 4.3+, found %q", overview.Version)
-	}
-
-	f.publishWhenRouted("retry-after-delay")
-	var first *pb.Message
-	select {
-	case first = <-f.messages:
-	case <-time.After(10 * time.Second):
-		t.Fatal("initial message was not delivered")
-	}
-	queueData, queueStatus, queueErr := f.managementRequest(http.MethodGet, "/api/queues/"+url.PathEscape(f.vhost)+"/"+url.PathEscape(amqp.SourceName(f.source)), nil)
-	require.NoError(t, queueErr)
-	require.Equal(t, http.StatusOK, queueStatus)
-	var queue struct {
-		Arguments map[string]any `json:"arguments"`
-	}
-	require.NoError(t, json.Unmarshal(queueData, &queue))
-	assert.Equal(t, "failed", queue.Arguments["x-delayed-retry-type"])
-
-	started := time.Now()
-	require.Nil(t, f.prov.Retry(f.ctx, f.source, first.GetUuid(), 2))
-	select {
-	case early := <-f.messages:
-		t.Fatalf("message was retried before its delay: %q after %s", early.GetUuid(), time.Since(started))
-	case <-time.After(time.Second):
-	}
-	select {
-	case redelivered := <-f.messages:
-		assert.Equal(t, "retry-after-delay", string(redelivered.GetBody()))
-		assert.GreaterOrEqual(t, time.Since(started), time.Second)
-	case <-time.After(10 * time.Second):
-		t.Fatal("message was not redelivered after delayed retry")
-	}
-}
-
 func Test_AMQP10DeliveryTimeoutRecreatesConsumerAndRedelivers(t *testing.T) {
 	t.Setenv("ARKE_BROKER_USERNAME", "admin")
 	t.Setenv("ARKE_BROKER_PASSWORD", "admin")

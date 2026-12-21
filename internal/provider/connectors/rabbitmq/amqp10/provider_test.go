@@ -613,21 +613,17 @@ func Test_amqp10provider_StubbedMethods(t *testing.T) {
 
 type nackDeliveryContextStub struct {
 	rabbitmqamqp.IDeliveryContext
-	message                  *amqpgo.Message
-	mu                       sync.Mutex
-	acceptErr                error
-	acceptCalls              int
-	acceptStarted            chan struct{}
-	releaseAccept            <-chan struct{}
-	requeueErr               error
-	requeueCalls             int
-	requeueDeliveryFailed    bool
-	requeueStarted           chan struct{}
-	releaseRequeue           <-chan struct{}
-	delayRetryErr            error
-	delayRetryCalls          int
-	delayRetryDelay          time.Duration
-	delayRetryDeliveryFailed bool
+	message               *amqpgo.Message
+	mu                    sync.Mutex
+	acceptErr             error
+	acceptCalls           int
+	acceptStarted         chan struct{}
+	releaseAccept         <-chan struct{}
+	requeueErr            error
+	requeueCalls          int
+	requeueDeliveryFailed bool
+	requeueStarted        chan struct{}
+	releaseRequeue        <-chan struct{}
 }
 
 func (stub *nackDeliveryContextStub) Message() *amqpgo.Message {
@@ -665,13 +661,6 @@ func (stub *nackDeliveryContextStub) RequeueWithAnnotationsAndDeliveryFailed(_ c
 	return err
 }
 
-func (stub *nackDeliveryContextStub) DelayRetry(_ context.Context, delay time.Duration, deliveryFailed bool) error {
-	stub.delayRetryCalls++
-	stub.delayRetryDelay = delay
-	stub.delayRetryDeliveryFailed = deliveryFailed
-	return stub.delayRetryErr
-}
-
 func Test_amqp10provider_Nack(t *testing.T) {
 	t.Run("requeues active delivery", func(t *testing.T) {
 		ctx, clientIdentifier := newTestProviderContext(t, "nack")
@@ -679,7 +668,7 @@ func Test_amqp10provider_Nack(t *testing.T) {
 		bd := &BrokerDetails{ClientIdentifier: clientIdentifier, ActiveMessages: util.NewConcurrentMap()}
 		subscription := &ConsumerSessionManager{SessionManager: SessionManager{bd: bd}}
 		delivery := &nackDeliveryContextStub{message: &amqpgo.Message{DeliveryTag: []byte("nack-tag")}}
-		require.True(t, subscription.addActiveDelivery("message-id", newActiveDelivery(subscription, delivery, false)))
+		require.True(t, subscription.addActiveDelivery("message-id", newActiveDelivery(subscription, delivery)))
 		prov.connections.Add(clientIdentifier, bd)
 
 		require.Nil(t, prov.Nack(ctx, "message-id"))
@@ -719,7 +708,7 @@ func Test_amqp10provider_Nack(t *testing.T) {
 		prov := newTestRabbitMQAMQP10Provider()
 		bd := &BrokerDetails{ClientIdentifier: clientIdentifier, ActiveMessages: util.NewConcurrentMap()}
 		delivery := &nackDeliveryContextStub{requeueErr: errors.New("settlement failed")}
-		bd.ActiveMessages.Add("message-id", newActiveDelivery(nil, delivery, false))
+		bd.ActiveMessages.Add("message-id", newActiveDelivery(nil, delivery))
 		prov.connections.Add(clientIdentifier, bd)
 
 		err := prov.Nack(ctx, "message-id")
@@ -740,7 +729,7 @@ func Test_amqp10provider_Nack(t *testing.T) {
 			requeueStarted: requeueStarted,
 			releaseRequeue: releaseRequeue,
 		}
-		bd.ActiveMessages.Add("message-id", newActiveDelivery(nil, delivery, false))
+		bd.ActiveMessages.Add("message-id", newActiveDelivery(nil, delivery))
 		prov.connections.Add(clientIdentifier, bd)
 
 		firstResult := make(chan *pb.Error, 1)
@@ -766,32 +755,6 @@ func Test_amqp10provider_Nack(t *testing.T) {
 		assert.Equal(t, 1, delivery.requeueCalls)
 	})
 
-	t.Run("shares the settlement claim with retry", func(t *testing.T) {
-		ctx, clientIdentifier := newTestProviderContext(t, "nack-retry-concurrent")
-		prov := newTestRabbitMQAMQP10Provider()
-		bd := &BrokerDetails{ClientIdentifier: clientIdentifier, ActiveMessages: util.NewConcurrentMap()}
-		requeueStarted := make(chan struct{}, 1)
-		releaseRequeue := make(chan struct{})
-		delivery := &nackDeliveryContextStub{requeueStarted: requeueStarted, releaseRequeue: releaseRequeue}
-		bd.ActiveMessages.Add("message-id", newActiveDelivery(nil, delivery, true))
-		prov.connections.Add(clientIdentifier, bd)
-
-		firstResult := make(chan *pb.Error, 1)
-		go func() { firstResult <- prov.Nack(ctx, "message-id") }()
-		select {
-		case <-requeueStarted:
-		case <-time.After(time.Second):
-			t.Fatal("Nack did not reach broker settlement")
-		}
-
-		retryErr := prov.Retry(ctx, nil, "message-id", 5)
-		require.NotNil(t, retryErr)
-		assert.Equal(t, "Settlement already in progress for message uuid message-id", retryErr.GetMessage())
-		close(releaseRequeue)
-		require.Nil(t, <-firstResult)
-		assert.Equal(t, 1, delivery.requeueCalls)
-		assert.Zero(t, delivery.delayRetryCalls)
-	})
 }
 
 func Test_activeDeliverySettlementClaimIsSharedWithAck(t *testing.T) {
@@ -800,7 +763,7 @@ func Test_activeDeliverySettlementClaimIsSharedWithAck(t *testing.T) {
 	delivery := newActiveDelivery(nil, &nackDeliveryContextStub{
 		acceptStarted: acceptStarted,
 		releaseAccept: releaseAccept,
-	}, false)
+	})
 	acceptResult := make(chan error, 1)
 	go func() { acceptResult <- delivery.delivery.Accept(context.Background()) }()
 	select {
@@ -813,94 +776,6 @@ func Test_activeDeliverySettlementClaimIsSharedWithAck(t *testing.T) {
 	require.ErrorIs(t, requeueErr, errSettlementInProgress)
 	close(releaseAccept)
 	require.NoError(t, <-acceptResult)
-}
-
-func Test_amqp10provider_Retry(t *testing.T) {
-	t.Run("schedules delayed redelivery", func(t *testing.T) {
-		ctx, clientIdentifier := newTestProviderContext(t, "retry")
-		prov := newTestRabbitMQAMQP10Provider()
-		bd := &BrokerDetails{ClientIdentifier: clientIdentifier, ActiveMessages: util.NewConcurrentMap()}
-		subscription := &ConsumerSessionManager{SessionManager: SessionManager{bd: bd}}
-		delivery := &nackDeliveryContextStub{message: &amqpgo.Message{DeliveryTag: []byte("retry-tag")}}
-		require.True(t, subscription.addActiveDelivery("message-id", newActiveDelivery(subscription, delivery, true)))
-		prov.connections.Add(clientIdentifier, bd)
-
-		require.Nil(t, prov.Retry(ctx, nil, "message-id", 5))
-		assert.Equal(t, 1, delivery.delayRetryCalls)
-		assert.Equal(t, 5*time.Second, delivery.delayRetryDelay)
-		assert.True(t, delivery.delayRetryDeliveryFailed)
-		assert.Zero(t, delivery.requeueCalls)
-		_, ok := bd.ActiveMessages.Get("message-id")
-		assert.False(t, ok)
-		assert.Empty(t, subscription.deliveryUUIDByTag)
-	})
-
-	t.Run("immediately requeues when queue lacks delayed-retry configuration", func(t *testing.T) {
-		ctx, clientIdentifier := newTestProviderContext(t, "retry-unavailable")
-		prov := newTestRabbitMQAMQP10Provider()
-		bd := &BrokerDetails{ClientIdentifier: clientIdentifier, ActiveMessages: util.NewConcurrentMap()}
-		delivery := &nackDeliveryContextStub{}
-		bd.ActiveMessages.Add("message-id", newActiveDelivery(nil, delivery, false))
-		prov.connections.Add(clientIdentifier, bd)
-
-		require.Nil(t, prov.Retry(ctx, nil, "message-id", 5))
-		assert.Zero(t, delivery.delayRetryCalls)
-		assert.Equal(t, 1, delivery.requeueCalls)
-		assert.True(t, delivery.requeueDeliveryFailed)
-		_, ok := bd.ActiveMessages.Get("message-id")
-		assert.False(t, ok)
-	})
-
-	t.Run("requeues when delayed retry fails", func(t *testing.T) {
-		ctx, clientIdentifier := newTestProviderContext(t, "retry-fallback")
-		prov := newTestRabbitMQAMQP10Provider()
-		bd := &BrokerDetails{ClientIdentifier: clientIdentifier, ActiveMessages: util.NewConcurrentMap()}
-		delivery := &nackDeliveryContextStub{delayRetryErr: errors.New("delay failed")}
-		bd.ActiveMessages.Add("message-id", newActiveDelivery(nil, delivery, true))
-		prov.connections.Add(clientIdentifier, bd)
-
-		require.Nil(t, prov.Retry(ctx, nil, "message-id", 5))
-		assert.Equal(t, 1, delivery.delayRetryCalls)
-		assert.Equal(t, 1, delivery.requeueCalls)
-		assert.True(t, delivery.requeueDeliveryFailed)
-		_, ok := bd.ActiveMessages.Get("message-id")
-		assert.False(t, ok)
-	})
-
-	t.Run("retains active delivery when retry and requeue both fail", func(t *testing.T) {
-		ctx, clientIdentifier := newTestProviderContext(t, "retry-failure")
-		prov := newTestRabbitMQAMQP10Provider()
-		bd := &BrokerDetails{ClientIdentifier: clientIdentifier, ActiveMessages: util.NewConcurrentMap()}
-		delivery := &nackDeliveryContextStub{
-			delayRetryErr: errors.New("delay failed"),
-			requeueErr:    errors.New("requeue failed"),
-		}
-		bd.ActiveMessages.Add("message-id", newActiveDelivery(nil, delivery, true))
-		prov.connections.Add(clientIdentifier, bd)
-
-		err := prov.Retry(ctx, nil, "message-id", 5)
-		require.NotNil(t, err)
-		assert.Equal(t, "Retry failed for message uuid message-id: delayed retry: delay failed; requeue fallback: requeue failed", err.GetMessage())
-		_, ok := bd.ActiveMessages.Get("message-id")
-		assert.True(t, ok)
-
-		// A failed attempt leaves the delivery available for another settlement.
-		delivery.delayRetryErr = nil
-		require.Nil(t, prov.Retry(ctx, nil, "message-id", 5))
-		assert.Equal(t, 2, delivery.delayRetryCalls)
-		_, ok = bd.ActiveMessages.Get("message-id")
-		assert.False(t, ok)
-	})
-
-	t.Run("reports missing message", func(t *testing.T) {
-		ctx, clientIdentifier := newTestProviderContext(t, "retry-missing")
-		prov := newTestRabbitMQAMQP10Provider()
-		prov.connections.Add(clientIdentifier, &BrokerDetails{ClientIdentifier: clientIdentifier, ActiveMessages: util.NewConcurrentMap()})
-
-		err := prov.Retry(ctx, nil, "missing-id", 5)
-		require.NotNil(t, err)
-		assert.Equal(t, "No message with uuid missing-id", err.GetMessage())
-	})
 }
 
 func Test_amqp10provider_Ack(t *testing.T) {
@@ -1331,7 +1206,7 @@ func Test_queueSpecificationClassic(t *testing.T) {
 		},
 	}
 
-	specification, err := queueSpecification(source, false)
+	specification, err := queueSpecification(source)
 
 	require.NoError(t, err)
 	classic, ok := specification.(*rabbitmqamqp.ClassicQueueSpecification)
@@ -1349,7 +1224,7 @@ func Test_queueSpecificationClassic(t *testing.T) {
 func Test_queueSpecificationQuorumAndExpiryFallback(t *testing.T) {
 	source := &pb.Source{Name: "orders", Type: pb.Source_QUEUE, AutoDelete: false}
 
-	specification, err := queueSpecification(source, false)
+	specification, err := queueSpecification(source)
 
 	require.NoError(t, err)
 	quorum, ok := specification.(*rabbitmqamqp.QuorumQueueSpecification)
@@ -1359,7 +1234,7 @@ func Test_queueSpecificationQuorumAndExpiryFallback(t *testing.T) {
 
 	source.AutoDelete = true
 	source.Name = "temporary"
-	specification, err = queueSpecification(source, false)
+	specification, err = queueSpecification(source)
 
 	require.NoError(t, err)
 	classic, ok := specification.(*rabbitmqamqp.ClassicQueueSpecification)
@@ -1368,14 +1243,14 @@ func Test_queueSpecificationQuorumAndExpiryFallback(t *testing.T) {
 
 	source.AutoDelete = false
 	source.Exclusive = true
-	specification, err = queueSpecification(source, false)
+	specification, err = queueSpecification(source)
 	require.NoError(t, err)
 	quorum, ok = specification.(*rabbitmqamqp.QuorumQueueSpecification)
 	require.True(t, ok)
 	assert.EqualValues(t, (5 * time.Minute).Milliseconds(), quorum.AutoExpire)
 
 	source.Options = map[string]string{"Expires": "0"}
-	specification, err = queueSpecification(source, false)
+	specification, err = queueSpecification(source)
 	require.NoError(t, err)
 	quorum, ok = specification.(*rabbitmqamqp.QuorumQueueSpecification)
 	require.True(t, ok)
@@ -1383,49 +1258,20 @@ func Test_queueSpecificationQuorumAndExpiryFallback(t *testing.T) {
 }
 
 func Test_queueSpecificationRejectsUnsupportedAndInvalidOptions(t *testing.T) {
-	_, err := queueSpecification(&pb.Source{Type: pb.Source_QUEUE, Options: map[string]string{"Offset": "1"}}, false)
+	_, err := queueSpecification(&pb.Source{Type: pb.Source_QUEUE, Options: map[string]string{"Offset": "1"}})
 	assert.EqualError(t, err, "Offset is an unsupported source option")
 
-	_, err = queueSpecification(&pb.Source{Type: pb.Source_STREAM}, false)
+	_, err = queueSpecification(&pb.Source{Type: pb.Source_STREAM})
 	assert.EqualError(t, err, "stream sources are not supported for queue declaration")
 
-	_, err = queueSpecification(&pb.Source{Type: pb.Source_TargetType(99)}, false)
+	_, err = queueSpecification(&pb.Source{Type: pb.Source_TargetType(99)})
 	assert.EqualError(t, err, "source type 99 is not supported for queue declaration")
 
-	_, err = queueSpecification(&pb.Source{Type: pb.Source_QUEUE, Options: map[string]string{"MessageTTL": "invalid"}}, false)
+	_, err = queueSpecification(&pb.Source{Type: pb.Source_QUEUE, Options: map[string]string{"MessageTTL": "invalid"}})
 	assert.EqualError(t, err, "value for MessageTTL option must be a quoted integer")
 
-	_, err = queueSpecification(&pb.Source{Type: pb.Source_QUEUE, Options: map[string]string{"Expires": "invalid"}}, false)
+	_, err = queueSpecification(&pb.Source{Type: pb.Source_QUEUE, Options: map[string]string{"Expires": "invalid"}})
 	assert.EqualError(t, err, "value for Expires option must be a quoted integer")
-}
-
-func Test_queueSpecificationEnablesDelayedRetryOnQuorumQueues(t *testing.T) {
-	specification, err := queueSpecification(&pb.Source{Name: "orders", Type: pb.Source_QUEUE}, true)
-
-	require.NoError(t, err)
-	quorum, ok := specification.(*rabbitmqamqp.QuorumQueueSpecification)
-	require.True(t, ok)
-	assert.Equal(t, rabbitmqamqp.QuorumQueueDelayedRetryFailed, quorum.DelayedRetryType)
-}
-
-func Test_supportsQuorumDelayedRetry(t *testing.T) {
-	tests := []struct {
-		name       string
-		properties map[string]any
-		want       bool
-	}{
-		{name: "RabbitMQ 4.3", properties: map[string]any{"product": "RabbitMQ", "version": "4.3.0"}, want: true},
-		{name: "RabbitMQ later major", properties: map[string]any{"product": "RabbitMQ", "version": "5.0.0"}, want: true},
-		{name: "older RabbitMQ", properties: map[string]any{"product": "RabbitMQ", "version": "4.2.9"}},
-		{name: "unknown server", properties: map[string]any{"version": "4.3.0"}},
-		{name: "other product", properties: map[string]any{"product": "Other", "version": "4.3.0"}},
-		{name: "invalid version", properties: map[string]any{"product": "RabbitMQ", "version": "latest"}},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			assert.Equal(t, test.want, supportsQuorumDelayedRetry(test.properties))
-		})
-	}
 }
 
 func Test_amqp10provider_declareQueueReturnsBrokerError(t *testing.T) {
@@ -1452,52 +1298,6 @@ func Test_amqp10provider_declareQueueAcceptsPreconditionFailure(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, bd.queueExists("already-exists"))
 	connection.AssertNumberOfCalls(t, "DeclareQueue", 1)
-}
-
-func Test_amqp10provider_declareQueueEnablesDelayedRetryWhenSupported(t *testing.T) {
-	connection := &rabbitMQAMQP10ConnectionMock{properties: map[string]any{"product": "RabbitMQ", "version": "4.3.0"}}
-	bd := &BrokerDetails{ctx: context.Background(), Connection: connection}
-	prov := newTestRabbitMQAMQP10Provider()
-	connection.On("DeclareQueue", bd.ctx, mock.MatchedBy(func(specification rabbitmqamqp.IQueueSpecification) bool {
-		quorum, ok := specification.(*rabbitmqamqp.QuorumQueueSpecification)
-		return ok && quorum.DelayedRetryType == rabbitmqamqp.QuorumQueueDelayedRetryFailed
-	})).Return(nil, nil).Once()
-
-	err := prov.declareQueue(&pb.Source{Name: "orders", Type: pb.Source_QUEUE}, bd)
-
-	require.NoError(t, err)
-	assert.True(t, bd.isDelayedRetryEnabled("orders.quorum"))
-	connection.AssertExpectations(t)
-}
-
-func Test_amqp10provider_declareQueueLeavesDelayedRetryDisabledWhenUnsupported(t *testing.T) {
-	connection := &rabbitMQAMQP10ConnectionMock{properties: map[string]any{"product": "RabbitMQ", "version": "4.2.0"}}
-	bd := &BrokerDetails{ctx: context.Background(), Connection: connection}
-	connection.On("DeclareQueue", bd.ctx, mock.MatchedBy(func(specification rabbitmqamqp.IQueueSpecification) bool {
-		quorum, ok := specification.(*rabbitmqamqp.QuorumQueueSpecification)
-		return ok && quorum.DelayedRetryType == ""
-	})).Return(nil, nil).Once()
-
-	err := newTestRabbitMQAMQP10Provider().declareQueue(&pb.Source{Name: "orders", Type: pb.Source_QUEUE}, bd)
-
-	require.NoError(t, err)
-	assert.False(t, bd.isDelayedRetryEnabled("orders.quorum"))
-	connection.AssertExpectations(t)
-}
-
-func Test_amqp10provider_declareQueueTreatsExistingQueueAsWithoutDelayedRetry(t *testing.T) {
-	connection := &rabbitMQAMQP10ConnectionMock{properties: map[string]any{"product": "RabbitMQ", "version": "4.3.0"}}
-	bd := &BrokerDetails{ctx: context.Background(), Connection: connection}
-	connection.On("DeclareQueue", bd.ctx, mock.MatchedBy(func(specification rabbitmqamqp.IQueueSpecification) bool {
-		quorum, ok := specification.(*rabbitmqamqp.QuorumQueueSpecification)
-		return ok && quorum.DelayedRetryType == rabbitmqamqp.QuorumQueueDelayedRetryFailed
-	})).Return(nil, rabbitmqamqp.ErrPreconditionFailed).Once()
-
-	err := newTestRabbitMQAMQP10Provider().declareQueue(&pb.Source{Name: "pre-existing", Type: pb.Source_QUEUE}, bd)
-
-	require.NoError(t, err)
-	assert.False(t, bd.isDelayedRetryEnabled("pre-existing.quorum"))
-	connection.AssertExpectations(t)
 }
 
 func Test_amqp10provider_subscribeDeclaresQueueAfterExchange(t *testing.T) {

@@ -60,23 +60,20 @@ type ConsumerSessionManager struct {
 
 // activeDelivery lets consumer teardown remove only handles owned by one consumer.
 type activeDelivery struct {
-	subscription        *ConsumerSessionManager
-	delivery            ramqp.IDeliveryContext
-	delayedRetryEnabled bool
+	subscription *ConsumerSessionManager
+	delivery     ramqp.IDeliveryContext
 }
 
-func newActiveDelivery(subscription *ConsumerSessionManager, delivery ramqp.IDeliveryContext, delayedRetryEnabled bool) activeDelivery {
+func newActiveDelivery(subscription *ConsumerSessionManager, delivery ramqp.IDeliveryContext) activeDelivery {
 	if delivery == nil {
 		return activeDelivery{
-			subscription:        subscription,
-			delayedRetryEnabled: delayedRetryEnabled,
+			subscription: subscription,
 		}
 	}
 	settlement := &atomic.Bool{}
 	return activeDelivery{
-		subscription:        subscription,
-		delivery:            &settlementDeliveryContext{IDeliveryContext: delivery, settlement: settlement},
-		delayedRetryEnabled: delayedRetryEnabled,
+		subscription: subscription,
+		delivery:     &settlementDeliveryContext{IDeliveryContext: delivery, settlement: settlement},
 	}
 }
 
@@ -125,10 +122,6 @@ func (delivery *settlementDeliveryContext) RequeueWithAnnotationsAndDeliveryFail
 	return delivery.settle(func() error {
 		return delivery.IDeliveryContext.RequeueWithAnnotationsAndDeliveryFailed(ctx, annotations, deliveryFailed)
 	})
-}
-
-func (delivery *settlementDeliveryContext) DelayRetry(ctx context.Context, delay time.Duration, deliveryFailed bool) error {
-	return delivery.settle(func() error { return delivery.IDeliveryContext.DelayRetry(ctx, delay, deliveryFailed) })
 }
 
 func (s *ConsumerSessionManager) configureStateTransitions() {
@@ -365,7 +358,7 @@ func (s *ConsumerSessionManager) deliver(session *consumerSession, delCtx ramqp.
 	if m == nil {
 		return lifecycleStateNone, false
 	}
-	active := newActiveDelivery(s, delCtx, s.bd.isDelayedRetryEnabled(amqp.SourceName(s.source)))
+	active := newActiveDelivery(s, delCtx)
 	if !s.addActiveDelivery(m.Uuid, active) {
 		return lifecycleStateNone, false
 	}
