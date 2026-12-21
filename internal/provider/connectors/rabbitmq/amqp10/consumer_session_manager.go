@@ -10,7 +10,6 @@ import (
 	"regexp"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	goamqp "github.com/Azure/go-amqp"
@@ -62,6 +61,7 @@ type ConsumerSessionManager struct {
 type activeDelivery struct {
 	subscription *ConsumerSessionManager
 	delivery     ramqp.IDeliveryContext
+	settlement   *deliverySettlement
 }
 
 func newActiveDelivery(subscription *ConsumerSessionManager, delivery ramqp.IDeliveryContext) activeDelivery {
@@ -70,58 +70,38 @@ func newActiveDelivery(subscription *ConsumerSessionManager, delivery ramqp.IDel
 			subscription: subscription,
 		}
 	}
-	settlement := &atomic.Bool{}
 	return activeDelivery{
 		subscription: subscription,
-		delivery:     &settlementDeliveryContext{IDeliveryContext: delivery, settlement: settlement},
+		delivery:     delivery,
+		settlement:   &deliverySettlement{},
 	}
 }
 
 var errSettlementInProgress = errors.New("settlement already in progress")
 var errDeliveryReleased = errors.New("broker released a delivery after acknowledgement timeout")
 
-// settlementDeliveryContext gates every disposition through the same atomic
-// claim. This also protects an Ack implementation that calls Accept directly.
-type settlementDeliveryContext struct {
-	ramqp.IDeliveryContext
-	settlement *atomic.Bool
+// deliverySettlement serializes dispositions on one delivery context.
+type deliverySettlement struct {
+	mu      sync.Mutex
+	settled bool
 }
 
-func (delivery *settlementDeliveryContext) settle(settle func() error) error {
-	if !delivery.settlement.CompareAndSwap(false, true) {
+func (delivery activeDelivery) settle(settle func(ramqp.IDeliveryContext) error) error {
+	if delivery.settlement == nil {
+		return settle(delivery.delivery)
+	}
+	if !delivery.settlement.mu.TryLock() {
 		return errSettlementInProgress
 	}
-	err := settle()
-	if err != nil {
-		delivery.settlement.Store(false)
+	defer delivery.settlement.mu.Unlock()
+	if delivery.settlement.settled {
+		return errSettlementInProgress
 	}
-	return err
-}
-
-func (delivery *settlementDeliveryContext) Accept(ctx context.Context) error {
-	return delivery.settle(func() error { return delivery.IDeliveryContext.Accept(ctx) })
-}
-
-func (delivery *settlementDeliveryContext) Discard(ctx context.Context, e *goamqp.Error) error {
-	return delivery.settle(func() error { return delivery.IDeliveryContext.Discard(ctx, e) })
-}
-
-func (delivery *settlementDeliveryContext) DiscardWithAnnotations(ctx context.Context, annotations goamqp.Annotations) error {
-	return delivery.settle(func() error { return delivery.IDeliveryContext.DiscardWithAnnotations(ctx, annotations) })
-}
-
-func (delivery *settlementDeliveryContext) Requeue(ctx context.Context) error {
-	return delivery.settle(func() error { return delivery.IDeliveryContext.Requeue(ctx) })
-}
-
-func (delivery *settlementDeliveryContext) RequeueWithAnnotations(ctx context.Context, annotations goamqp.Annotations) error {
-	return delivery.settle(func() error { return delivery.IDeliveryContext.RequeueWithAnnotations(ctx, annotations) })
-}
-
-func (delivery *settlementDeliveryContext) RequeueWithAnnotationsAndDeliveryFailed(ctx context.Context, annotations goamqp.Annotations, deliveryFailed bool) error {
-	return delivery.settle(func() error {
-		return delivery.IDeliveryContext.RequeueWithAnnotationsAndDeliveryFailed(ctx, annotations, deliveryFailed)
-	})
+	if err := settle(delivery.delivery); err != nil {
+		return err
+	}
+	delivery.settlement.settled = true
+	return nil
 }
 
 func (s *ConsumerSessionManager) configureStateTransitions() {

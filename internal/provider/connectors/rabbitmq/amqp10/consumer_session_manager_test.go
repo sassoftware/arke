@@ -530,7 +530,7 @@ func Test_SubscriptionRunningCancellationUnblocksMessageForwarding(t *testing.T)
 	source := newTestQueueSource()
 	subscription := newTestSubscription(t, ctx, source, consumer, make(chan *pb.Message))
 	otherSubscription := &ConsumerSessionManager{}
-	otherDelivery := activeDelivery{subscription: otherSubscription, delivery: delivery}
+	otherDelivery := newActiveDelivery(otherSubscription, delivery)
 	subscription.bd.ActiveMessages.Add("other-subscription-message", otherDelivery)
 	result := make(chan lifecycleState, 1)
 	go func() {

@@ -765,24 +765,33 @@ func Test_activeDeliverySettlementClaimIsSharedWithAck(t *testing.T) {
 		releaseAccept: releaseAccept,
 	})
 	acceptResult := make(chan error, 1)
-	go func() { acceptResult <- delivery.delivery.Accept(context.Background()) }()
+	go func() {
+		acceptResult <- delivery.settle(func(deliveryContext rabbitmqamqp.IDeliveryContext) error {
+			return deliveryContext.Accept(context.Background())
+		})
+	}()
 	select {
 	case <-acceptStarted:
 	case <-time.After(time.Second):
 		t.Fatal("Ack did not reach delivery settlement")
 	}
 
-	requeueErr := delivery.delivery.RequeueWithAnnotationsAndDeliveryFailed(context.Background(), nil, true)
-	require.ErrorIs(t, requeueErr, errSettlementInProgress)
+	requeueResult := make(chan error, 1)
+	go func() {
+		requeueResult <- delivery.settle(func(deliveryContext rabbitmqamqp.IDeliveryContext) error {
+			return deliveryContext.RequeueWithAnnotationsAndDeliveryFailed(context.Background(), nil, true)
+		})
+	}()
 	close(releaseAccept)
 	require.NoError(t, <-acceptResult)
+	require.ErrorIs(t, <-requeueResult, errSettlementInProgress)
 }
 
 func Test_amqp10provider_Ack(t *testing.T) {
 	prov, ctx, bd := newAckTestProvider(t)
 	deliveryCtx := &subscriptionDeliveryStub{}
 	subscription := &ConsumerSessionManager{SessionManager: SessionManager{bd: bd}}
-	active := activeDelivery{subscription: subscription, delivery: deliveryCtx}
+	active := newActiveDelivery(subscription, deliveryCtx)
 	bd.ActiveMessages.Add("message-id", active)
 
 	err := prov.Ack(ctx, "message-id")
@@ -820,7 +829,7 @@ func Test_amqp10provider_AckInvalidStreamActiveMessage(t *testing.T) {
 func Test_amqp10provider_AckUnknownUUID(t *testing.T) {
 	prov, ctx, bd := newAckTestProvider(t)
 	deliveryCtx := &subscriptionDeliveryStub{}
-	bd.ActiveMessages.Add("other-id", activeDelivery{subscription: &ConsumerSessionManager{}, delivery: deliveryCtx})
+	bd.ActiveMessages.Add("other-id", newActiveDelivery(&ConsumerSessionManager{}, deliveryCtx))
 
 	err := prov.Ack(ctx, "unknown-id")
 
@@ -846,7 +855,7 @@ func Test_amqp10provider_AckSettlementError(t *testing.T) {
 	wantErr := errors.New("accept failed")
 	deliveryCtx := &subscriptionDeliveryStub{accept: func(context.Context) error { return wantErr }}
 	subscription := &ConsumerSessionManager{SessionManager: SessionManager{bd: bd}}
-	active := activeDelivery{subscription: subscription, delivery: deliveryCtx}
+	active := newActiveDelivery(subscription, deliveryCtx)
 	bd.ActiveMessages.Add("message-id", active)
 
 	err := prov.Ack(ctx, "message-id")

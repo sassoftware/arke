@@ -282,7 +282,9 @@ func (prov *rabbitMQAMQP10Provider) Ack(ctx context.Context, msgid string) *pb.E
 		if delivery.delivery == nil {
 			return &pb.Error{Message: fmt.Sprintf("Invalid active delivery for message uuid %s", msgid)}
 		}
-		if err := delivery.delivery.Accept(ctx); err != nil {
+		if err := delivery.settle(func(deliveryContext rabbitmqamqp.IDeliveryContext) error {
+			return deliveryContext.Accept(ctx)
+		}); err != nil {
 			util.Logger.Warn(i18n.ClientAckError, err.Error(), bd.ClientIdentifier)
 			deleteTrackedActiveDelivery(bd, msgid, delivery)
 			return &pb.Error{Message: fmt.Sprintf("Ack failed for message uuid %s: %v", msgid, err)}
@@ -325,7 +327,9 @@ func (prov *rabbitMQAMQP10Provider) Nack(ctx context.Context, msgid string) *pb.
 		}
 
 		// Return the failed delivery to the broker for redelivery.
-		err := delivery.delivery.RequeueWithAnnotationsAndDeliveryFailed(ctx, nil, true)
+		err := delivery.settle(func(deliveryContext rabbitmqamqp.IDeliveryContext) error {
+			return deliveryContext.RequeueWithAnnotationsAndDeliveryFailed(ctx, nil, true)
+		})
 		if errors.Is(err, errSettlementInProgress) {
 			return &pb.Error{Message: fmt.Sprintf("Settlement already in progress for message uuid %s", msgid)}
 		}
