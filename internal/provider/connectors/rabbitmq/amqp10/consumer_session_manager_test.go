@@ -307,12 +307,12 @@ func Test_SubscriptionLateDeliveryReleaseDoesNotSettleAfterNack(t *testing.T) {
 	prov := newTestRabbitMQAMQP10Provider()
 	prov.connections.Add(clientIdentifier, bd)
 	require.Nil(t, prov.Nack(ctx, "message-id"), "application Nack completes before the asynchronous timeout callback")
-	assert.Equal(t, 1, activeContext.requeueCalls)
+	assert.Equal(t, 1, activeContext.discardCalls)
 
 	releasedContext := &subscriptionDeliveryStub{message: &amqp.Message{DeliveryTag: append([]byte(nil), tag...)}}
 	consumerOptions.OnDeliveryRelease(releasedContext, releasedContext.Message())
 	assert.Zero(t, releasedContext.acceptCalls, "late timeout callback must not issue a second disposition")
-	assert.Equal(t, 1, activeContext.requeueCalls, "the completed Nack must remain the only disposition")
+	assert.Equal(t, 1, activeContext.discardCalls, "the completed Nack must remain the only disposition")
 	assert.Len(t, deliveryTimeout, 1, "timeout release event is queued for consumer recovery")
 
 	_, cancel := context.WithCancel(ctx)

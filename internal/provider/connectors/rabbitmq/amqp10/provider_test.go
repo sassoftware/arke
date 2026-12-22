@@ -619,6 +619,10 @@ type nackDeliveryContextStub struct {
 	acceptCalls           int
 	acceptStarted         chan struct{}
 	releaseAccept         <-chan struct{}
+	discardErr            error
+	discardCalls          int
+	discardStarted        chan struct{}
+	releaseDiscard        <-chan struct{}
 	requeueErr            error
 	requeueCalls          int
 	requeueDeliveryFailed bool
@@ -635,6 +639,21 @@ func (stub *nackDeliveryContextStub) Accept(context.Context) error {
 	stub.acceptCalls++
 	err := stub.acceptErr
 	started, release := stub.acceptStarted, stub.releaseAccept
+	stub.mu.Unlock()
+	if started != nil {
+		started <- struct{}{}
+	}
+	if release != nil {
+		<-release
+	}
+	return err
+}
+
+func (stub *nackDeliveryContextStub) Discard(context.Context, *amqpgo.Error) error {
+	stub.mu.Lock()
+	stub.discardCalls++
+	err := stub.discardErr
+	started, release := stub.discardStarted, stub.releaseDiscard
 	stub.mu.Unlock()
 	if started != nil {
 		started <- struct{}{}
@@ -662,7 +681,7 @@ func (stub *nackDeliveryContextStub) RequeueWithAnnotationsAndDeliveryFailed(_ c
 }
 
 func Test_amqp10provider_Nack(t *testing.T) {
-	t.Run("requeues active delivery", func(t *testing.T) {
+	t.Run("rejects active delivery without requeue", func(t *testing.T) {
 		ctx, clientIdentifier := newTestProviderContext(t, "nack")
 		prov := newTestRabbitMQAMQP10Provider()
 		bd := &BrokerDetails{ClientIdentifier: clientIdentifier, ActiveMessages: util.NewConcurrentMap()}
@@ -672,8 +691,8 @@ func Test_amqp10provider_Nack(t *testing.T) {
 		prov.connections.Add(clientIdentifier, bd)
 
 		require.Nil(t, prov.Nack(ctx, "message-id"))
-		assert.Equal(t, 1, delivery.requeueCalls)
-		assert.True(t, delivery.requeueDeliveryFailed)
+		assert.Equal(t, 1, delivery.discardCalls)
+		assert.Zero(t, delivery.requeueCalls)
 		_, ok := bd.ActiveMessages.Get("message-id")
 		assert.False(t, ok)
 		assert.Empty(t, subscription.deliveryUUIDByTag)
@@ -707,14 +726,14 @@ func Test_amqp10provider_Nack(t *testing.T) {
 		ctx, clientIdentifier := newTestProviderContext(t, "nack-error")
 		prov := newTestRabbitMQAMQP10Provider()
 		bd := &BrokerDetails{ClientIdentifier: clientIdentifier, ActiveMessages: util.NewConcurrentMap()}
-		delivery := &nackDeliveryContextStub{requeueErr: errors.New("settlement failed")}
+		delivery := &nackDeliveryContextStub{discardErr: errors.New("settlement failed")}
 		bd.ActiveMessages.Add("message-id", newActiveDelivery(nil, delivery))
 		prov.connections.Add(clientIdentifier, bd)
 
 		err := prov.Nack(ctx, "message-id")
 		require.NotNil(t, err)
 		assert.Equal(t, "Nack failed for message uuid message-id: settlement failed", err.GetMessage())
-		assert.Equal(t, 1, delivery.requeueCalls)
+		assert.Equal(t, 1, delivery.discardCalls)
 		_, ok := bd.ActiveMessages.Get("message-id")
 		assert.False(t, ok)
 	})
@@ -723,11 +742,11 @@ func Test_amqp10provider_Nack(t *testing.T) {
 		ctx, clientIdentifier := newTestProviderContext(t, "nack-concurrent")
 		prov := newTestRabbitMQAMQP10Provider()
 		bd := &BrokerDetails{ClientIdentifier: clientIdentifier, ActiveMessages: util.NewConcurrentMap()}
-		requeueStarted := make(chan struct{}, 2)
-		releaseRequeue := make(chan struct{})
+		discardStarted := make(chan struct{}, 2)
+		releaseDiscard := make(chan struct{})
 		delivery := &nackDeliveryContextStub{
-			requeueStarted: requeueStarted,
-			releaseRequeue: releaseRequeue,
+			discardStarted: discardStarted,
+			releaseDiscard: releaseDiscard,
 		}
 		bd.ActiveMessages.Add("message-id", newActiveDelivery(nil, delivery))
 		prov.connections.Add(clientIdentifier, bd)
@@ -735,9 +754,9 @@ func Test_amqp10provider_Nack(t *testing.T) {
 		firstResult := make(chan *pb.Error, 1)
 		go func() { firstResult <- prov.Nack(ctx, "message-id") }()
 		select {
-		case <-requeueStarted:
+		case <-discardStarted:
 		case <-time.After(time.Second):
-			t.Fatal("first Nack did not reach broker settlement")
+			t.Fatal("first Nack did not reach broker rejection")
 		}
 
 		secondErr := prov.Nack(ctx, "message-id")
@@ -745,14 +764,14 @@ func Test_amqp10provider_Nack(t *testing.T) {
 		assert.Equal(t, "Settlement already in progress for message uuid message-id", secondErr.GetMessage())
 		_, stillActive := bd.ActiveMessages.Get("message-id")
 		assert.True(t, stillActive, "a Nack rejected before broker settlement must not remove the in-flight delivery")
-		close(releaseRequeue)
+		close(releaseDiscard)
 		select {
 		case firstErr := <-firstResult:
 			require.Nil(t, firstErr)
 		case <-time.After(time.Second):
 			t.Fatal("first Nack did not finish")
 		}
-		assert.Equal(t, 1, delivery.requeueCalls)
+		assert.Equal(t, 1, delivery.discardCalls)
 	})
 
 }

@@ -326,9 +326,10 @@ func (prov *rabbitMQAMQP10Provider) Nack(ctx context.Context, msgid string) *pb.
 			return &pb.Error{Message: fmt.Sprintf("Active delivery for message uuid %s has no delivery context", msgid)}
 		}
 
-		// Return the failed delivery to the broker for redelivery.
+		// Match AMQP 0.9.1 Nack(false): reject/discard this delivery rather than
+		// requeue it. Delayed retry is handled separately by Retry.
 		err := delivery.settle(func(deliveryContext rabbitmqamqp.IDeliveryContext) error {
-			return deliveryContext.RequeueWithAnnotationsAndDeliveryFailed(ctx, nil, true)
+			return deliveryContext.Discard(ctx, nil)
 		})
 		if errors.Is(err, errSettlementInProgress) {
 			return &pb.Error{Message: fmt.Sprintf("Settlement already in progress for message uuid %s", msgid)}
