@@ -16,9 +16,11 @@ import (
 	"math/big"
 	"net/http"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
+	amqpgo "github.com/Azure/go-amqp"
 	rabbitmqamqp "github.com/rabbitmq/rabbitmq-amqp-go-client/pkg/rabbitmqamqp"
 	pb "github.com/sassoftware/arke/api"
 	"github.com/sassoftware/arke/internal/provider"
@@ -602,12 +604,6 @@ func Test_amqp10provider_StubbedMethods(t *testing.T) {
 	// TODO: Issue 200 - delete
 	assert.Nil(t, prov.PublishOne(context.Background(), nil))
 
-	// TODO: Issue ... - delete
-	assert.Nil(t, prov.Nack(context.Background(), ""))
-
-	// TODO: Issue 195 - delete
-	assert.Nil(t, prov.Retry(context.Background(), nil, "", 0))
-
 	// TODO: Issue 196 - delete
 	assert.Nil(t, prov.DeadLetter(context.Background(), nil, ""))
 
@@ -615,11 +611,206 @@ func Test_amqp10provider_StubbedMethods(t *testing.T) {
 	assert.NotNil(t, prov.SourceStats(context.Background(), nil))
 }
 
+type nackDeliveryContextStub struct {
+	rabbitmqamqp.IDeliveryContext
+	message               *amqpgo.Message
+	mu                    sync.Mutex
+	acceptErr             error
+	acceptCalls           int
+	acceptStarted         chan struct{}
+	releaseAccept         <-chan struct{}
+	discardErr            error
+	discardCalls          int
+	discardStarted        chan struct{}
+	releaseDiscard        <-chan struct{}
+	requeueErr            error
+	requeueCalls          int
+	requeueDeliveryFailed bool
+	requeueStarted        chan struct{}
+	releaseRequeue        <-chan struct{}
+}
+
+func (stub *nackDeliveryContextStub) Message() *amqpgo.Message {
+	return stub.message
+}
+
+func (stub *nackDeliveryContextStub) Accept(context.Context) error {
+	stub.mu.Lock()
+	stub.acceptCalls++
+	err := stub.acceptErr
+	started, release := stub.acceptStarted, stub.releaseAccept
+	stub.mu.Unlock()
+	if started != nil {
+		started <- struct{}{}
+	}
+	if release != nil {
+		<-release
+	}
+	return err
+}
+
+func (stub *nackDeliveryContextStub) Discard(context.Context, *amqpgo.Error) error {
+	stub.mu.Lock()
+	stub.discardCalls++
+	err := stub.discardErr
+	started, release := stub.discardStarted, stub.releaseDiscard
+	stub.mu.Unlock()
+	if started != nil {
+		started <- struct{}{}
+	}
+	if release != nil {
+		<-release
+	}
+	return err
+}
+
+func (stub *nackDeliveryContextStub) RequeueWithAnnotationsAndDeliveryFailed(_ context.Context, _ amqpgo.Annotations, deliveryFailed bool) error {
+	stub.mu.Lock()
+	stub.requeueCalls++
+	stub.requeueDeliveryFailed = deliveryFailed
+	err := stub.requeueErr
+	started, release := stub.requeueStarted, stub.releaseRequeue
+	stub.mu.Unlock()
+	if started != nil {
+		started <- struct{}{}
+	}
+	if release != nil {
+		<-release
+	}
+	return err
+}
+
+func Test_amqp10provider_Nack(t *testing.T) {
+	t.Run("rejects active delivery without requeue", func(t *testing.T) {
+		ctx, clientIdentifier := newTestProviderContext(t, "nack")
+		prov := newTestRabbitMQAMQP10Provider()
+		bd := &BrokerDetails{ClientIdentifier: clientIdentifier, ActiveMessages: util.NewConcurrentMap()}
+		subscription := &ConsumerSessionManager{SessionManager: SessionManager{bd: bd}}
+		delivery := &nackDeliveryContextStub{message: &amqpgo.Message{DeliveryTag: []byte("nack-tag")}}
+		require.True(t, subscription.addActiveDelivery("message-id", newActiveDelivery(subscription, delivery)))
+		prov.connections.Add(clientIdentifier, bd)
+
+		require.Nil(t, prov.Nack(ctx, "message-id"))
+		assert.Equal(t, 1, delivery.discardCalls)
+		assert.Zero(t, delivery.requeueCalls)
+		_, ok := bd.ActiveMessages.Get("message-id")
+		assert.False(t, ok)
+		assert.Empty(t, subscription.deliveryUUIDByTag)
+	})
+
+	t.Run("removes active delivery without context", func(t *testing.T) {
+		ctx, clientIdentifier := newTestProviderContext(t, "nack-no-context")
+		prov := newTestRabbitMQAMQP10Provider()
+		bd := &BrokerDetails{ClientIdentifier: clientIdentifier, ActiveMessages: util.NewConcurrentMap()}
+		bd.ActiveMessages.Add("message-id", activeDelivery{})
+		prov.connections.Add(clientIdentifier, bd)
+
+		err := prov.Nack(ctx, "message-id")
+		require.NotNil(t, err)
+		assert.Equal(t, "Active delivery for message uuid message-id has no delivery context", err.GetMessage())
+		_, ok := bd.ActiveMessages.Get("message-id")
+		assert.False(t, ok)
+	})
+
+	t.Run("reports missing delivery", func(t *testing.T) {
+		ctx, clientIdentifier := newTestProviderContext(t, "nack-missing")
+		prov := newTestRabbitMQAMQP10Provider()
+		prov.connections.Add(clientIdentifier, &BrokerDetails{ClientIdentifier: clientIdentifier, ActiveMessages: util.NewConcurrentMap()})
+
+		err := prov.Nack(ctx, "missing-id")
+		require.NotNil(t, err)
+		assert.Equal(t, "No message with uuid missing-id", err.GetMessage())
+	})
+
+	t.Run("returns contextual settlement error and removes active delivery", func(t *testing.T) {
+		ctx, clientIdentifier := newTestProviderContext(t, "nack-error")
+		prov := newTestRabbitMQAMQP10Provider()
+		bd := &BrokerDetails{ClientIdentifier: clientIdentifier, ActiveMessages: util.NewConcurrentMap()}
+		delivery := &nackDeliveryContextStub{discardErr: errors.New("settlement failed")}
+		bd.ActiveMessages.Add("message-id", newActiveDelivery(nil, delivery))
+		prov.connections.Add(clientIdentifier, bd)
+
+		err := prov.Nack(ctx, "message-id")
+		require.NotNil(t, err)
+		assert.Equal(t, "Nack failed for message uuid message-id: settlement failed", err.GetMessage())
+		assert.Equal(t, 1, delivery.discardCalls)
+		_, ok := bd.ActiveMessages.Get("message-id")
+		assert.False(t, ok)
+	})
+
+	t.Run("does not settle a delivery twice concurrently", func(t *testing.T) {
+		ctx, clientIdentifier := newTestProviderContext(t, "nack-concurrent")
+		prov := newTestRabbitMQAMQP10Provider()
+		bd := &BrokerDetails{ClientIdentifier: clientIdentifier, ActiveMessages: util.NewConcurrentMap()}
+		discardStarted := make(chan struct{}, 2)
+		releaseDiscard := make(chan struct{})
+		delivery := &nackDeliveryContextStub{
+			discardStarted: discardStarted,
+			releaseDiscard: releaseDiscard,
+		}
+		bd.ActiveMessages.Add("message-id", newActiveDelivery(nil, delivery))
+		prov.connections.Add(clientIdentifier, bd)
+
+		firstResult := make(chan *pb.Error, 1)
+		go func() { firstResult <- prov.Nack(ctx, "message-id") }()
+		select {
+		case <-discardStarted:
+		case <-time.After(time.Second):
+			t.Fatal("first Nack did not reach broker rejection")
+		}
+
+		secondErr := prov.Nack(ctx, "message-id")
+		require.NotNil(t, secondErr)
+		assert.Equal(t, "Settlement already in progress for message uuid message-id", secondErr.GetMessage())
+		_, stillActive := bd.ActiveMessages.Get("message-id")
+		assert.True(t, stillActive, "a Nack rejected before broker settlement must not remove the in-flight delivery")
+		close(releaseDiscard)
+		select {
+		case firstErr := <-firstResult:
+			require.Nil(t, firstErr)
+		case <-time.After(time.Second):
+			t.Fatal("first Nack did not finish")
+		}
+		assert.Equal(t, 1, delivery.discardCalls)
+	})
+
+}
+
+func Test_activeDeliverySettlementClaimIsSharedWithAck(t *testing.T) {
+	acceptStarted := make(chan struct{}, 1)
+	releaseAccept := make(chan struct{})
+	delivery := newActiveDelivery(nil, &nackDeliveryContextStub{
+		acceptStarted: acceptStarted,
+		releaseAccept: releaseAccept,
+	})
+	acceptResult := make(chan error, 1)
+	go func() {
+		acceptResult <- delivery.settle(func(deliveryContext rabbitmqamqp.IDeliveryContext) error {
+			return deliveryContext.Accept(context.Background())
+		})
+	}()
+	select {
+	case <-acceptStarted:
+	case <-time.After(time.Second):
+		t.Fatal("Ack did not reach delivery settlement")
+	}
+
+	requeueResult := make(chan error, 1)
+	go func() {
+		requeueResult <- delivery.settle(func(deliveryContext rabbitmqamqp.IDeliveryContext) error {
+			return deliveryContext.RequeueWithAnnotationsAndDeliveryFailed(context.Background(), nil, true)
+		})
+	}()
+	close(releaseAccept)
+	require.NoError(t, <-acceptResult)
+	require.ErrorIs(t, <-requeueResult, errSettlementInProgress)
+}
+
 func Test_amqp10provider_Ack(t *testing.T) {
 	prov, ctx, bd := newAckTestProvider(t)
 	deliveryCtx := &subscriptionDeliveryStub{}
 	subscription := &ConsumerSessionManager{SessionManager: SessionManager{bd: bd}}
-	active := activeDelivery{subscription: subscription, delivery: deliveryCtx}
+	active := newActiveDelivery(subscription, deliveryCtx)
 	bd.ActiveMessages.Add("message-id", active)
 
 	err := prov.Ack(ctx, "message-id")
@@ -657,7 +848,7 @@ func Test_amqp10provider_AckInvalidStreamActiveMessage(t *testing.T) {
 func Test_amqp10provider_AckUnknownUUID(t *testing.T) {
 	prov, ctx, bd := newAckTestProvider(t)
 	deliveryCtx := &subscriptionDeliveryStub{}
-	bd.ActiveMessages.Add("other-id", activeDelivery{subscription: &ConsumerSessionManager{}, delivery: deliveryCtx})
+	bd.ActiveMessages.Add("other-id", newActiveDelivery(&ConsumerSessionManager{}, deliveryCtx))
 
 	err := prov.Ack(ctx, "unknown-id")
 
@@ -683,7 +874,7 @@ func Test_amqp10provider_AckSettlementError(t *testing.T) {
 	wantErr := errors.New("accept failed")
 	deliveryCtx := &subscriptionDeliveryStub{accept: func(context.Context) error { return wantErr }}
 	subscription := &ConsumerSessionManager{SessionManager: SessionManager{bd: bd}}
-	active := activeDelivery{subscription: subscription, delivery: deliveryCtx}
+	active := newActiveDelivery(subscription, deliveryCtx)
 	bd.ActiveMessages.Add("message-id", active)
 
 	err := prov.Ack(ctx, "message-id")

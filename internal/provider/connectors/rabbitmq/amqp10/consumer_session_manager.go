@@ -37,15 +37,9 @@ type consumerSession struct {
 	startedAt       time.Time
 	incoming        chan ramqp.IDeliveryContext
 	receiveErrors   chan error
-	deliveryTimeout <-chan deliveryReleaseEvent
+	deliveryTimeout <-chan struct{}
 	cancel          context.CancelFunc
 	receiveWG       sync.WaitGroup
-}
-
-type deliveryReleaseEvent struct {
-	deliveryTag    string
-	hasDeliveryTag bool
-	err            error
 }
 
 // ConsumerSessionManager runs one consumer on top of the shared SessionManager.
@@ -61,12 +55,6 @@ type ConsumerSessionManager struct {
 	deliveryUUIDByTag map[string]string
 	// Releases can arrive before Receive's buffered delivery is registered.
 	releasedDeliveryTags map[string]struct{}
-}
-
-// activeDelivery lets consumer teardown remove only handles owned by one consumer.
-type activeDelivery struct {
-	subscription *ConsumerSessionManager
-	delivery     ramqp.IDeliveryContext
 }
 
 func (s *ConsumerSessionManager) configureStateTransitions() {
@@ -112,13 +100,13 @@ func (s *ConsumerSessionManager) releaseSession() {
 // createConsumer creates an AMQP 1.0 consumer and returns its delivery-release
 // event channel. If creation fails, it returns a nil consumer, the state to
 // enter next, and any transition error.
-func (s *ConsumerSessionManager) createConsumer(queueName string) (rabbitMQAMQP10ConsumerShim, <-chan deliveryReleaseEvent, lifecycleState, *lifecycleStateTransitionError) {
+func (s *ConsumerSessionManager) createConsumer(queueName string) (rabbitMQAMQP10ConsumerShim, <-chan struct{}, lifecycleState, *lifecycleStateTransitionError) {
 	linkName := fmt.Sprintf("%s-consumer-%s", s.bd.ClientIdentifier, queueName)
 	deliveryTimeoutBuffer := int(s.source.GetPrefetchCount())
 	if deliveryTimeoutBuffer <= 0 {
 		deliveryTimeoutBuffer = 256
 	}
-	deliveryTimeout := make(chan deliveryReleaseEvent, deliveryTimeoutBuffer)
+	deliveryTimeout := make(chan struct{}, deliveryTimeoutBuffer)
 	conn := s.bd.connection()
 	if conn == nil {
 		// disconnect() clears the connection, so there is nothing to consume from.
@@ -142,18 +130,17 @@ func (s *ConsumerSessionManager) createConsumer(queueName string) (rabbitMQAMQP1
 				logger.Debugf("SAC state changed for consumerID %s on queue %s: active=%v", consumer.Id(), queue, isActive)
 			}
 		}
-		opts.OnDeliveryRelease = func(deliveryCtx ramqp.IDeliveryContext, message *goamqp.Message) {
-			// RabbitMQ has already released this delivery. Accepting the release
-			// unlocks the AMQP 1.0 consumer, allowing RabbitMQ to redeliver it.
-			err := deliveryCtx.Accept(context.Background())
-			timeoutMessage := fmt.Sprintf("acknowledgement timed out for queue %s", queueName)
-			if err != nil {
-				timeoutMessage += fmt.Sprintf("; failed to acknowledge released delivery: %v", err)
-			}
-			util.Logger.Warn(i18n.ClientAckError, timeoutMessage, s.bd.ClientIdentifier)
+		opts.OnDeliveryRelease = func(_ ramqp.IDeliveryContext, message *goamqp.Message) {
+			// The client dispatches this callback asynchronously. The delivery may
+			// already have been settled through Arke's active delivery by the time
+			// this callback starts, so do not issue a second disposition here.
+			// Closing and recreating this consumer link releases any remaining
+			// unsettled deliveries for broker redelivery.
 			tag, hasTag := deliveryTagKey(message)
+			s.markUnregisteredRelease(tag, hasTag)
+			util.Logger.Warn(i18n.ClientAckError, fmt.Sprintf("acknowledgement timed out for queue %s; recreating consumer", queueName), s.bd.ClientIdentifier)
 			select {
-			case deliveryTimeout <- deliveryReleaseEvent{deliveryTag: tag, hasDeliveryTag: hasTag, err: err}:
+			case deliveryTimeout <- struct{}{}:
 			case <-s.ctx.Done():
 			}
 		}
@@ -204,7 +191,7 @@ func rabbitMQSupportsDeliveryRelease(properties map[string]any) bool {
 	return major > 4 || (major == 4 && minor >= 3)
 }
 
-func (s *ConsumerSessionManager) startReceiving(consumer rabbitMQAMQP10ConsumerShim, queueName string, deliveryTimeout <-chan deliveryReleaseEvent) *consumerSession {
+func (s *ConsumerSessionManager) startReceiving(consumer rabbitMQAMQP10ConsumerShim, queueName string, deliveryTimeout <-chan struct{}) *consumerSession {
 	ctx, cancel := context.WithCancel(s.ctx)
 	session := &consumerSession{
 		consumer:        consumer,
@@ -287,11 +274,8 @@ func (s *ConsumerSessionManager) consume(session *consumerSession) (lifecycleSta
 			}
 		case err := <-session.receiveErrors:
 			return s.recoverFromReceiveError(session, err), nil
-		case release := <-session.deliveryTimeout:
-			s.removeActiveDelivery(release.deliveryTag, release.hasDeliveryTag, release.err == nil)
-			if release.err != nil {
-				return s.recoverFromDeliveryReleaseSettlementError(session, release.err), nil
-			}
+		case <-session.deliveryTimeout:
+			return s.recoverFromDeliveryRelease(session), nil
 		case delCtx := <-session.incoming:
 			if next, leave := s.deliver(session, delCtx, events); leave {
 				return next, nil
@@ -307,7 +291,7 @@ func (s *ConsumerSessionManager) deliver(session *consumerSession, delCtx ramqp.
 	if m == nil {
 		return lifecycleStateNone, false
 	}
-	active := activeDelivery{subscription: s, delivery: delCtx}
+	active := newActiveDelivery(s, delCtx)
 	if !s.addActiveDelivery(m.Uuid, active) {
 		return lifecycleStateNone, false
 	}
@@ -320,14 +304,8 @@ func (s *ConsumerSessionManager) deliver(session *consumerSession, delCtx ramqp.
 			return lifecycleStateNone, false
 		case err := <-session.receiveErrors:
 			return s.recoverFromReceiveError(session, err), true
-		case release := <-session.deliveryTimeout:
-			s.removeActiveDelivery(release.deliveryTag, release.hasDeliveryTag, release.err == nil)
-			if release.err != nil {
-				return s.recoverFromDeliveryReleaseSettlementError(session, release.err), true
-			}
-			if tag, ok := deliveryTagKey(delCtx.Message()); ok && release.hasDeliveryTag && tag == release.deliveryTag {
-				return lifecycleStateNone, false
-			}
+		case <-session.deliveryTimeout:
+			return s.recoverFromDeliveryRelease(session), true
 		case <-events:
 			// A wake-up can outlive its event, so keep forwarding when none is pending.
 			if next := s.takeEventAfter(s.connectionGeneration); next != lifecycleStateNone {
@@ -343,19 +321,18 @@ func (s *ConsumerSessionManager) deliver(session *consumerSession, delCtx ramqp.
 	}
 }
 
-// recoverFromDeliveryReleaseSettlementError handles a failed settlement of a
-// delivery already released by RabbitMQ. The timeout itself is not a consumer
-// failure, but only a successful Accept confirms the broker has unlocked the
-// consumer; on failure, recreate the consumer rather than keep using a consumer
-// whose released delivery may still be blocking it.
-func (s *ConsumerSessionManager) recoverFromDeliveryReleaseSettlementError(session *consumerSession, err error) lifecycleState {
+// recoverFromDeliveryRelease closes the consumer link after the broker reports
+// a released delivery. This avoids settling the same delivery both through an
+// application Ack/Nack and the asynchronous timeout callback; link close lets
+// RabbitMQ redeliver any remaining unsettled deliveries.
+func (s *ConsumerSessionManager) recoverFromDeliveryRelease(session *consumerSession) lifecycleState {
 	if time.Since(session.startedAt) >= consumerStableDuration {
 		s.resetRecovery()
 	}
 	s.lastRecoveryError = &lifecycleStateTransitionError{
 		name:             "consumer",
-		err:              err,
-		msg:              "failed to acknowledge timed-out delivery release",
+		err:              errDeliveryReleased,
+		msg:              "recreating consumer after delivery release",
 		target:           session.queueName,
 		clientIdentifier: s.bd.ClientIdentifier,
 	}
@@ -369,38 +346,22 @@ func deliveryTagKey(message *goamqp.Message) (string, bool) {
 	return string(message.DeliveryTag), true
 }
 
-func (s *ConsumerSessionManager) removeActiveDelivery(tag string, hasTag, rememberUnregistered bool) {
+// markUnregisteredRelease prevents Receive from forwarding a timed-out delivery
+// that was already queued before its release callback ran. The consumer is
+// recreated after the accompanying event, which clears these markers.
+func (s *ConsumerSessionManager) markUnregisteredRelease(tag string, hasTag bool) {
 	if !hasTag {
 		return
 	}
-
 	s.deliveryIndexMu.Lock()
 	defer s.deliveryIndexMu.Unlock()
-
-	// The callback may receive a copy of the message, so use its delivery tag
-	// rather than pointer identity or the optional AMQP MessageID property.
-	uuid, ok := s.deliveryUUIDByTag[tag]
-	if !ok {
-		if rememberUnregistered {
-			if s.releasedDeliveryTags == nil {
-				s.releasedDeliveryTags = make(map[string]struct{})
-			}
-			s.releasedDeliveryTags[tag] = struct{}{}
-		}
+	if _, registered := s.deliveryUUIDByTag[tag]; registered {
 		return
 	}
-	value, ok := s.bd.ActiveMessages.Get(uuid)
-	if ok {
-		delivery, ok := value.(activeDelivery)
-		if ok && delivery.subscription == s && delivery.delivery != nil {
-			if deliveryTag, hasTag := deliveryTagKey(delivery.delivery.Message()); hasTag && deliveryTag == tag {
-				s.bd.ActiveMessages.DeleteIfEqual(uuid, delivery)
-			}
-		}
+	if s.releasedDeliveryTags == nil {
+		s.releasedDeliveryTags = make(map[string]struct{})
 	}
-	if s.deliveryUUIDByTag[tag] == uuid {
-		delete(s.deliveryUUIDByTag, tag)
-	}
+	s.releasedDeliveryTags[tag] = struct{}{}
 }
 
 func (s *ConsumerSessionManager) addActiveDelivery(uuid string, delivery activeDelivery) bool {

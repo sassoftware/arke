@@ -6,6 +6,7 @@ package amqp10
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -35,6 +36,7 @@ type subscribeStreamConnectionStub struct {
 	closeErr         error
 	declareStreamErr error
 	consumer         stream.Consumer
+	consumerFactory  func() stream.Consumer
 	consumerErr      error
 	connectCalls     int
 	closeCalls       int
@@ -42,6 +44,7 @@ type subscribeStreamConnectionStub struct {
 	consumerCalls    int
 	declaredStream   string
 	declaredTTL      int64
+	storeOffsetErr   error
 	storedOffsets    []storedStreamOffset
 	consumerRequests chan subscribeStreamConsumerRequest
 }
@@ -73,6 +76,10 @@ func (s *subscribeStreamConnectionStub) IsClosed() bool {
 
 func (s *subscribeStreamConnectionStub) NewConsumer(streamName, consumerName, offset string, handler func(stream.Delivery), singleActive bool) (stream.Consumer, error) {
 	s.consumerCalls++
+	consumer := s.consumer
+	if s.consumerFactory != nil {
+		consumer = s.consumerFactory()
+	}
 	s.consumerRequests <- subscribeStreamConsumerRequest{
 		streamName:   streamName,
 		consumerName: consumerName,
@@ -80,7 +87,7 @@ func (s *subscribeStreamConnectionStub) NewConsumer(streamName, consumerName, of
 		singleActive: singleActive,
 		handler:      handler,
 	}
-	return s.consumer, s.consumerErr
+	return consumer, s.consumerErr
 }
 
 func (s *subscribeStreamConnectionStub) DeclareStream(streamName string, ttl int64) error {
@@ -90,6 +97,9 @@ func (s *subscribeStreamConnectionStub) DeclareStream(streamName string, ttl int
 }
 
 func (s *subscribeStreamConnectionStub) StoreOffset(streamName, consumerName string, offset int64) error {
+	if s.storeOffsetErr != nil {
+		return s.storeOffsetErr
+	}
 	s.storedOffsets = append(s.storedOffsets, storedStreamOffset{
 		streamName:   streamName,
 		consumerName: consumerName,
@@ -133,7 +143,7 @@ func newStreamSubscribeFixture(t *testing.T, streamConn *subscribeStreamConnecti
 
 func newSubscribeStreamConnectionStub() *subscribeStreamConnectionStub {
 	return &subscribeStreamConnectionStub{
-		consumerRequests: make(chan subscribeStreamConsumerRequest, 1),
+		consumerRequests: make(chan subscribeStreamConsumerRequest, 10),
 	}
 }
 
@@ -374,7 +384,20 @@ func Test_AMQP10StreamSubscribePassesConsumerSettingsAndDeliversMessages(t *test
 	require.True(t, ok)
 	active, ok := value.(stream.ActiveMessage)
 	require.True(t, ok)
+	streamConn.storeOffsetErr = errors.New("offset store failed")
+	active.Ack()
+	_, stillActive := bd.ActiveMessages.Get(message.GetUuid())
+	assert.True(t, stillActive, "failed offset storage should leave the delivery available for another Ack")
+	streamConn.storeOffsetErr = nil
 	require.Nil(t, prov.Ack(ctx, message.GetUuid()))
+	for attempt := 2; attempt <= 50; attempt++ {
+		ackErr := prov.Ack(ctx, message.GetUuid())
+		require.NotNil(t, ackErr, "ACK attempt %d", attempt)
+		assert.Equal(t, "No message with uuid "+message.GetUuid(), ackErr.GetMessage(), "ACK attempt %d", attempt)
+	}
+	active.Ack()
+	active.Nack()
+	assert.Equal(t, []storedStreamOffset{{streamName: "events", consumerName: "workers", offset: 42}}, streamConn.storedOffsets)
 
 	request.handler(stream.Delivery{
 		Message:    stream.Message{Body: []byte("second event")},
@@ -382,26 +405,56 @@ func Test_AMQP10StreamSubscribePassesConsumerSettingsAndDeliversMessages(t *test
 		Offset:     43,
 	})
 	secondMessage := <-messages
-
-	const ackAttempts = 50
-	for attempt := 2; attempt <= ackAttempts; attempt++ {
-		ackErr := prov.Ack(ctx, message.GetUuid())
-		require.NotNil(t, ackErr, "ACK attempt %d", attempt)
-		assert.Equal(t, "No message with uuid "+message.GetUuid(), ackErr.GetMessage(), "ACK attempt %d", attempt)
+	value, ok = bd.ActiveMessages.Get(secondMessage.GetUuid())
+	require.True(t, ok)
+	secondActive, ok := value.(stream.ActiveMessage)
+	require.True(t, ok)
+	require.Nil(t, prov.Nack(ctx, secondMessage.GetUuid()))
+	var nackWG sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		nackWG.Add(1)
+		go func() {
+			defer nackWG.Done()
+			secondActive.Nack()
+		}()
 	}
-	// Simulate an overlapping ACK that looked up the delivery before the first ACK removed it.
-	active.Ack()
-	require.Equal(t, []storedStreamOffset{{streamName: "events", consumerName: "workers", offset: 42}}, streamConn.storedOffsets)
-
-	secondValue, ok := bd.ActiveMessages.Get(secondMessage.GetUuid())
-	require.True(t, ok)
-	secondActive, ok := secondValue.(stream.ActiveMessage)
-	require.True(t, ok)
+	nackWG.Wait()
+	nackErr := prov.Nack(ctx, secondMessage.GetUuid())
+	require.NotNil(t, nackErr)
+	assert.Equal(t, "No message with uuid "+secondMessage.GetUuid(), nackErr.GetMessage())
+	_, secondMessageActive := bd.ActiveMessages.Get(secondMessage.GetUuid())
+	assert.False(t, secondMessageActive, "provider Nack should clear the active stream delivery")
 	secondActive.Nack()
 	assert.Len(t, streamConn.storedOffsets, 1, "Nack must not store a committed offset")
 	assert.Equal(t, int64(2), bd.consumed.Load())
 
-	request.handler(stream.Delivery{
+	var restartedRequest subscribeStreamConsumerRequest
+	select {
+	case restartedRequest = <-streamConn.consumerRequests:
+	case <-time.After(time.Second):
+		t.Fatal("stream consumer was not restarted after Nack")
+	}
+	assert.Equal(t, "43", restartedRequest.offset, "restart should resume from the uncommitted nacked offset")
+	restartedRequest.handler(stream.Delivery{
+		Message:    stream.Message{Body: []byte("redelivered event")},
+		StreamName: source.GetName(),
+		Offset:     43,
+	})
+	laterMessage := <-messages
+	laterValue, ok := bd.ActiveMessages.Get(laterMessage.GetUuid())
+	require.True(t, ok)
+	laterActive, ok := laterValue.(stream.ActiveMessage)
+	require.True(t, ok)
+	laterActive.Ack()
+	assert.Equal(t, []storedStreamOffset{
+		{streamName: "events", consumerName: "workers", offset: 42},
+		{streamName: "events", consumerName: "workers", offset: 43},
+	}, streamConn.storedOffsets, "redelivery should be acknowledged from its restarted consumer")
+	_, laterMessageActive := bd.ActiveMessages.Get(laterMessage.GetUuid())
+	assert.False(t, laterMessageActive)
+	assert.Equal(t, int64(3), bd.consumed.Load())
+
+	restartedRequest.handler(stream.Delivery{
 		Message:    stream.Message{Body: []byte("unsettled event")},
 		StreamName: source.GetName(),
 		Offset:     44,
@@ -427,6 +480,82 @@ func Test_AMQP10StreamSubscribePassesConsumerSettingsAndDeliversMessages(t *test
 	assert.True(t, otherSubscriptionMessageActive, "subscription teardown should preserve another subscription's delivery")
 }
 
+func Test_AMQP10StreamLaterAckCannotAdvancePastNackedOffset(t *testing.T) {
+	ctx := context.Background()
+	source := newStreamSubscribeSource()
+	source.PrefetchCount = 2
+	streamConn := newSubscribeStreamConnectionStub()
+	bd := &BrokerDetails{CommonBrokerDetails: amqp.CommonBrokerDetails{ActiveMessages: util.NewConcurrentMap()}}
+	activeDeliveries := newActiveDeliveryTracker(bd.ActiveMessages)
+	messageChannel := make(chan *pb.Message, 2)
+	restartRequests := newStreamReplayCoordinator()
+	handler := streamMessageHandler(ctx, bd, source, streamConn, source.GetName(), messageChannel, activeDeliveries, restartRequests, 0)
+
+	handler(stream.Delivery{Message: stream.Message{Body: []byte("failed")}, StreamName: source.GetName(), Offset: 10})
+	failed := <-messageChannel
+	failedValue, ok := bd.ActiveMessages.Get(failed.GetUuid())
+	require.True(t, ok)
+	failedActive, ok := failedValue.(stream.ActiveMessage)
+	require.True(t, ok)
+	failedActive.Nack()
+
+	handler(stream.Delivery{Message: stream.Message{Body: []byte("later")}, StreamName: source.GetName(), Offset: 11})
+	later := <-messageChannel
+	laterValue, ok := bd.ActiveMessages.Get(later.GetUuid())
+	require.True(t, ok)
+	laterActive, ok := laterValue.(stream.ActiveMessage)
+	require.True(t, ok)
+	laterActive.Ack()
+
+	assert.Empty(t, streamConn.storedOffsets, "later Ack must not store an offset past the Nacked item")
+	request, ok := restartRequests.take()
+	require.True(t, ok)
+	assert.Equal(t, int64(10), request.offset, "replay should start at the nacked offset")
+}
+
+func Test_AMQP10StreamConcurrentNacksCoalesceEarliestOffset(t *testing.T) {
+	ctx := context.Background()
+	source := newStreamSubscribeSource()
+	source.PrefetchCount = 2
+	streamConn := newSubscribeStreamConnectionStub()
+	bd := &BrokerDetails{CommonBrokerDetails: amqp.CommonBrokerDetails{ActiveMessages: util.NewConcurrentMap()}}
+	activeDeliveries := newActiveDeliveryTracker(bd.ActiveMessages)
+	messageChannel := make(chan *pb.Message, 2)
+	restartRequests := newStreamReplayCoordinator()
+	handler := streamMessageHandler(ctx, bd, source, streamConn, source.GetName(), messageChannel, activeDeliveries, restartRequests, 7)
+
+	handler(stream.Delivery{Message: stream.Message{Body: []byte("nack first")}, StreamName: source.GetName(), Offset: 10})
+	handler(stream.Delivery{Message: stream.Message{Body: []byte("nack second")}, StreamName: source.GetName(), Offset: 11})
+	nackedMessage, secondNackedMessage := <-messageChannel, <-messageChannel
+	nackedValue, ok := bd.ActiveMessages.Get(nackedMessage.GetUuid())
+	require.True(t, ok)
+	nacked, ok := nackedValue.(stream.ActiveMessage)
+	require.True(t, ok)
+	secondNackedValue, ok := bd.ActiveMessages.Get(secondNackedMessage.GetUuid())
+	require.True(t, ok)
+	secondNacked, ok := secondNackedValue.(stream.ActiveMessage)
+	require.True(t, ok)
+
+	var settlements sync.WaitGroup
+	settlements.Add(2)
+	go func() {
+		defer settlements.Done()
+		nacked.Nack()
+	}()
+	go func() {
+		defer settlements.Done()
+		secondNacked.Nack()
+	}()
+	settlements.Wait()
+
+	request, ok := restartRequests.take()
+	require.True(t, ok)
+	assert.Equal(t, uint64(7), request.generation)
+	assert.Equal(t, int64(10), request.offset, "coalesced replay must begin at the earliest failed offset")
+	_, ok = restartRequests.take()
+	assert.False(t, ok, "coalescing should leave exactly one restart request")
+}
+
 func Test_AMQP10StreamMessageHandlerStopsBlockedDeliveryOnCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -440,7 +569,7 @@ func Test_AMQP10StreamMessageHandlerStopsBlockedDeliveryOnCancellation(t *testin
 	}
 	messageChannel := make(chan *pb.Message)
 	activeDeliveries := newActiveDeliveryTracker(bd.ActiveMessages)
-	handler := streamMessageHandler(ctx, bd, source, streamConn, source.GetName(), messageChannel, activeDeliveries)
+	handler := streamMessageHandler(ctx, bd, source, streamConn, source.GetName(), messageChannel, activeDeliveries, nil, 0)
 	done := make(chan struct{})
 	go func() {
 		handler(stream.Delivery{

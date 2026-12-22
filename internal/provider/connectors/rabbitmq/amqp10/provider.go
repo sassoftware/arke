@@ -282,7 +282,9 @@ func (prov *rabbitMQAMQP10Provider) Ack(ctx context.Context, msgid string) *pb.E
 		if delivery.delivery == nil {
 			return &pb.Error{Message: fmt.Sprintf("Invalid active delivery for message uuid %s", msgid)}
 		}
-		if err := delivery.delivery.Accept(ctx); err != nil {
+		if err := delivery.settle(func(deliveryContext rabbitmqamqp.IDeliveryContext) error {
+			return deliveryContext.Accept(ctx)
+		}); err != nil {
 			util.Logger.Warn(i18n.ClientAckError, err.Error(), bd.ClientIdentifier)
 			deleteTrackedActiveDelivery(bd, msgid, delivery)
 			return &pb.Error{Message: fmt.Sprintf("Ack failed for message uuid %s: %v", msgid, err)}
@@ -299,12 +301,55 @@ func (prov *rabbitMQAMQP10Provider) Ack(ctx context.Context, msgid string) *pb.E
 	return nil
 }
 
-func (prov *rabbitMQAMQP10Provider) Nack(context.Context, string) *pb.Error {
+func (prov *rabbitMQAMQP10Provider) Nack(ctx context.Context, msgid string) *pb.Error {
+	bd, err := prov.getBrokerDetails(ctx)
+	if err != nil {
+		return &pb.Error{Message: err.Error()}
+	}
+
+	value, ok := bd.ActiveMessages.Get(msgid)
+	if !ok {
+		util.Logger.Debug(i18n.NackNoMessage, bd.ClientIdentifier, msgid)
+		return &pb.Error{Message: fmt.Sprintf("No message with uuid %s", msgid)}
+	}
+
+	switch delivery := value.(type) {
+	case stream.ActiveMessage:
+		if delivery.Nack == nil {
+			return &pb.Error{Message: fmt.Sprintf("Active stream message for uuid %s has no Nack callback", msgid)}
+		}
+		// Stream Nack releases the local delivery without committing its offset.
+		delivery.Nack()
+	case activeDelivery:
+		if delivery.delivery == nil {
+			deleteTrackedActiveDelivery(bd, msgid, delivery)
+			return &pb.Error{Message: fmt.Sprintf("Active delivery for message uuid %s has no delivery context", msgid)}
+		}
+
+		// Match AMQP 0.9.1 Nack(false): reject/discard this delivery rather than
+		// requeue it. Delayed retry is handled separately by Retry.
+		err := delivery.settle(func(deliveryContext rabbitmqamqp.IDeliveryContext) error {
+			return deliveryContext.Discard(ctx, nil)
+		})
+		if errors.Is(err, errSettlementInProgress) {
+			return &pb.Error{Message: fmt.Sprintf("Settlement already in progress for message uuid %s", msgid)}
+		}
+		deleteTrackedActiveDelivery(bd, msgid, delivery)
+		if err != nil {
+			util.Logger.Warn(i18n.ClientNackError, err.Error(), bd.ClientIdentifier)
+			return &pb.Error{Message: fmt.Sprintf("Nack failed for message uuid %s: %v", msgid, err)}
+		}
+	default:
+		return &pb.Error{Message: fmt.Sprintf("Invalid active delivery entry for message uuid %s", msgid)}
+	}
+
+	util.Logger.Debug(i18n.NackMessage, bd.ClientIdentifier, msgid)
 	return nil
 }
 
 func (prov *rabbitMQAMQP10Provider) Retry(context.Context, *pb.Source, string, int32) *pb.Error {
-	return nil
+	// AMQP 1.0 delayed retry is not implemented; the server falls back to Nack.
+	return &pb.Error{Message: "delayed retry is not implemented for AMQP 1.0"}
 }
 
 func (prov *rabbitMQAMQP10Provider) DeadLetter(context.Context, *pb.Source, string) *pb.Error {
@@ -517,7 +562,6 @@ func queueSpecification(source *pb.Source) (rabbitmqamqp.IQueueSpecification, er
 
 func (prov *rabbitMQAMQP10Provider) declareQueue(source *pb.Source, bd *BrokerDetails) error {
 	name := amqp.SourceName(source)
-
 	specification, err := queueSpecification(source)
 	if err != nil {
 		return err
