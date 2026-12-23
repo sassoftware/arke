@@ -442,7 +442,13 @@ func (s *ProducerServer) Publish(stream pb.Producer_PublishServer) error { //nol
 		}
 		messageChannel := make(chan *pb.Message)
 		errChan := make(chan *pb.Error)
+		// pubDone is closed once prov.Publish has returned; pubResult holds its
+		// return value and is only read after pubDone is closed.
+		pubDone := make(chan struct{})
+		var pubResult *pb.Error
+		done := make(chan struct{})
 		go func(mc chan<- *pb.Message, ec <-chan *pb.Error) {
+			defer close(done)
 			// close the channel so the prov.Publish knows to stop
 			defer close(mc)
 			stopPubFunc := false
@@ -498,7 +504,25 @@ func (s *ProducerServer) Publish(stream pb.Producer_PublishServer) error { //nol
 						stopPubFunc = true
 					case mc <- msg:
 						span.AddEvent("sent message to provider")
-						pubErr := <-ec
+						// The provider may return without answering a message it
+						// consumed, so never wait on ec alone. The value on ec is
+						// the provider's per-message result, not necessarily a
+						// broker acknowledgment (amqp10 answers once the message
+						// is accepted for sending; broker outcomes are only
+						// logged).
+						var pubErr *pb.Error
+						select {
+						case pubErr = <-ec:
+						case <-pubDone:
+							pubErr = pubResult
+							if pubErr == nil {
+								pubErr = &pb.Error{Message: "publish ended before the provider responded for the message"}
+							}
+							stopPubFunc = true
+						case <-ctx.Done():
+							pubErr = &pb.Error{Message: ctx.Err().Error()}
+							stopPubFunc = true
+						}
 						if pubErr != nil {
 							resp = &pb.MessageResponse{Success: false, Error: pubErr}
 							span.RecordError(errors.New(pubErr.GetMessage()))
@@ -542,8 +566,20 @@ func (s *ProducerServer) Publish(stream pb.Producer_PublishServer) error { //nol
 		}(messageChannel, errChan)
 
 		err := prov.Publish(ctx, messageChannel, errChan)
+		pubResult = err
+		close(pubDone)
 		if err != nil {
-			errChan <- err
+			// Deliver the error to the reader goroutine, which stops after
+			// responding, and wait for it so only one goroutine calls
+			// stream.Recv.
+			select {
+			case errChan <- err:
+			case <-done:
+			}
+			<-done
+			if stopPublish {
+				break
+			}
 			if clientExists(ctx) {
 				connected := prov.WaitForConnect(ctx)
 				if connected {
