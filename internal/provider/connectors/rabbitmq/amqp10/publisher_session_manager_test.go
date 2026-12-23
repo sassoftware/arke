@@ -721,6 +721,43 @@ func Test_PublishDeadLinkOnSendRecreatesPublisher(t *testing.T) {
 	assert.Len(t, second.sentMessages(), 1)
 }
 
+func Test_PublishCloseWaitsForInFlightSend(t *testing.T) {
+	stub := newPublisherStub(false)
+	entered, release := make(chan struct{}), make(chan struct{})
+	stub.publishFn = func(context.Context, *goamqp.Message, ramqp.PublishAsyncCallback) error {
+		close(entered)
+		<-release
+		return nil
+	}
+	bd, _ := newTestPublisherBD(t, stub)
+	r := startPublish(context.Background(), bd)
+	r.msgs <- pubMsg(pb.Address_QUEUE, "q", "a")
+	<-entered
+
+	bd.notifySessionManagers(sessionStateStopping, 0)
+	assert.Never(t, stub.closed, 200*time.Millisecond, 10*time.Millisecond)
+
+	close(release)
+	require.Eventually(t, stub.closed, 2*time.Second, time.Millisecond)
+	<-r.done
+}
+
+func Test_PublishNoNewSendAfterCycleEnds(t *testing.T) {
+	stub := newPublisherStub(false)
+	bd, _ := newTestPublisherBD(t, stub)
+	p := newPublisherSessionManager(bd)
+	done := startPublisherManager(t, p)
+	h, err := p.waitHandle(context.Background())
+	require.NoError(t, err)
+
+	p.endCycle()
+	assert.False(t, h.beginSend())
+
+	p.bd.notifySessionManagers(sessionStateStopping, 0)
+	waitDone(t, done)
+	p.waitClosed()
+}
+
 func Test_publishFailureDescription(t *testing.T) {
 	tests := []struct {
 		name   string

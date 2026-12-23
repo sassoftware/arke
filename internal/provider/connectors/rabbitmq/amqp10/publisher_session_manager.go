@@ -54,6 +54,20 @@ type publisherHandle struct {
 	down       <-chan struct{}
 	manager    *PublisherSessionManager
 	stats      publishStats
+	// sends is the manager's in-flight send counter for this publisher; see beginSend.
+	sends *sync.WaitGroup
+}
+
+// beginSend reserves the right to use the publisher. It fails once the cycle
+// has ended, so detachAndClose never closes a publisher a send is about to use.
+func (h *publisherHandle) beginSend() bool {
+	h.manager.mu.Lock()
+	defer h.manager.mu.Unlock()
+	if !h.manager.active || h.manager.epoch != h.epoch {
+		return false
+	}
+	h.sends.Add(1)
+	return true
 }
 
 // publish serves one provider.Publish call. The server expects exactly one
@@ -76,7 +90,12 @@ func (h *publisherHandle) publish(ctx context.Context, messageChannel <-chan *pb
 			if perr == nil {
 				// The stream ctx only bounds the in-flight slot and the
 				// confirmation wait; the callback never touches errChan.
-				if err := h.publisher.PublishAsync(ctx, amqpMsg, h.resultCallback(msg)); err != nil {
+				if !h.beginSend() {
+					return cycleEnded
+				}
+				err := h.publisher.PublishAsync(ctx, amqpMsg, h.resultCallback(msg))
+				h.sends.Done()
+				if err != nil {
 					if ctx.Err() != nil {
 						return nil
 					}
@@ -129,8 +148,11 @@ type PublisherSessionManager struct {
 	SessionManager
 
 	// mu guards the fields below. It is never held across a blocking call.
-	mu             sync.Mutex
-	publisher      rabbitMQAMQP10PublisherShim
+	mu        sync.Mutex
+	publisher rabbitMQAMQP10PublisherShim
+	// sends counts sends in flight on publisher, across cycles. It is created
+	// with the publisher so detachAndClose waits only for that publisher's sends.
+	sends          *sync.WaitGroup
 	active         bool
 	epoch          uint64
 	down           chan struct{}
@@ -221,6 +243,7 @@ func (p *PublisherSessionManager) ensurePublisher() sessionState {
 	}
 	p.mu.Lock()
 	p.publisher = publisher
+	p.sends = &sync.WaitGroup{}
 	p.mu.Unlock()
 	return sessionStateNone
 }
@@ -412,6 +435,7 @@ func (p *PublisherSessionManager) waitHandle(ctx context.Context) (*publisherHan
 				down:       p.down,
 				manager:    p,
 				stats:      p.bd,
+				sends:      p.sends,
 			}
 			p.mu.Unlock()
 			return h, nil
@@ -439,12 +463,14 @@ func (p *PublisherSessionManager) waitHandle(ctx context.Context) (*publisherHan
 }
 
 // detachAndClose removes the publisher so nothing can reach it, then closes it
-// in the background. Close waits for in-flight confirmations, which must not
-// hold up a transition.
+// in the background once sends already inside PublishAsync have returned (or
+// publisherCloseTimeout passed). Close waits for in-flight confirmations, which
+// must not hold up a transition. Callers end the cycle first, so no new send
+// can begin on this publisher.
 func (p *PublisherSessionManager) detachAndClose() {
 	p.mu.Lock()
-	publisher := p.publisher
-	p.publisher = nil
+	publisher, sends := p.publisher, p.sends
+	p.publisher, p.sends = nil, nil
 	if publisher != nil {
 		p.closeWG.Add(1)
 	}
@@ -456,6 +482,15 @@ func (p *PublisherSessionManager) detachAndClose() {
 		defer p.closeWG.Done()
 		ctx, cancel := context.WithTimeout(context.Background(), publisherCloseTimeout)
 		defer cancel()
+		drained := make(chan struct{})
+		go func() {
+			sends.Wait()
+			close(drained)
+		}()
+		select {
+		case <-drained:
+		case <-ctx.Done():
+		}
 		if err := publisher.Close(ctx); err != nil {
 			util.Logger.Warn(i18n.PublisherCloseError, p.bd.ClientIdentifier, err.Error())
 		}
