@@ -467,12 +467,13 @@ func (p *PublisherSessionManager) waitClosed() {
 	p.closeWG.Wait()
 }
 
-// publishTarget builds the destination for msg: queues and streams are addressed as queues,
-// everything else as an exchange with the subject as routing key. The library
-// percent-encodes both per the RabbitMQ AMQP address v2 format.
+// publishTarget builds the destination for msg: streams are addressed as queues,
+// everything else (including QUEUE, as in the AMQP 0.9.1 path) as an exchange with
+// the subject as routing key. The library percent-encodes both per the RabbitMQ
+// AMQP address v2 format.
 func publishTarget(msg *pb.Message) ramqp.ITargetAddress {
 	address := msg.GetAddress()
-	if t := address.GetType(); t == pb.Address_STREAM || t == pb.Address_QUEUE {
+	if address.GetType() == pb.Address_STREAM {
 		return &ramqp.QueueAddress{Queue: address.GetName()}
 	}
 	return &ramqp.ExchangeAddress{Exchange: address.GetName(), Key: address.GetSubjects()[0]}

@@ -471,7 +471,7 @@ func Test_PublishSendsMappedMessages(t *testing.T) {
 	m.Persistent = true
 	m.Headers = map[string]string{"Content-Type": "text/plain", "Content-Encoding": "gzip", "k": "v"}
 	assert.Nil(t, r.send(t, m))
-	assert.Nil(t, r.send(t, pubMsg(pb.Address_QUEUE, "q", "ignored")))
+	assert.Nil(t, r.send(t, pubMsg(pb.Address_QUEUE, "direct-ex", "q-key")))
 	assert.Nil(t, r.send(t, pubMsg(pb.Address_STREAM, "s", "ignored")))
 
 	sent := stub.sentMessages()
@@ -481,7 +481,8 @@ func Test_PublishSendsMappedMessages(t *testing.T) {
 	assert.Equal(t, "text/plain", *sent[0].Properties.ContentType)
 	assert.Equal(t, "gzip", *sent[0].Properties.ContentEncoding)
 	assert.Equal(t, "v", sent[0].ApplicationProperties["k"])
-	assert.Equal(t, "/queues/q", *sent[1].Properties.To)
+	// QUEUE routes through the named exchange and key, not straight to a queue.
+	assert.Equal(t, "/exchanges/direct-ex/q-key", *sent[1].Properties.To)
 	assert.Equal(t, "/queues/s", *sent[2].Properties.To)
 	assert.False(t, sent[1].Header.Durable)
 
